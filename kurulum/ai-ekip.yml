@@ -1,0 +1,90 @@
+name: AI Ekip
+on:
+  issue_comment:
+    types: [created]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  issues: write
+  actions: write
+
+jobs:
+  ekip:
+    # Yalnızca depo sahibinin AI Ekip konularına yazdığı mesajlar makine açar.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.comment.user.login == github.repository_owner &&
+       contains(github.event.issue.labels.*.name, 'ai-ekip'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    concurrency:
+      group: ai-ekip
+      cancel-in-progress: false
+    steps:
+      - name: Bekleyen mesaj var mı
+        id: bak
+        env:
+          GH_TOKEN: ${{ github.token }}
+          R: ${{ github.repository }}
+          O: ${{ github.repository_owner }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then echo "is=1" >> "$GITHUB_OUTPUT"; exit 0; fi
+          n=$(gh api "repos/$R/issues/comments?sort=created&direction=desc&per_page=100&since=$(date -u -d '2 days ago' +%FT%TZ)" \
+            --jq "[.[] | select(.user.login == \"$O\" and .reactions.eyes == 0)] | length")
+          if [ "$n" -gt 0 ]; then echo "is=1" >> "$GITHUB_OUTPUT"; fi
+
+      - name: Projeyi al
+        if: steps.bak.outputs.is
+        uses: actions/checkout@v4
+        with: { path: proje, fetch-depth: 0, persist-credentials: false }
+      - name: AI Ekip kodunu al
+        if: steps.bak.outputs.is
+        uses: actions/checkout@v4
+        with: { repository: "${{ github.repository_owner }}/ai-ekip", path: ekip, persist-credentials: false }
+      - name: .NET
+        if: steps.bak.outputs.is
+        uses: actions/setup-dotnet@v4
+        with: { dotnet-version: 9.0.x }
+      - name: Önceki sohbetleri geri yükle
+        if: steps.bak.outputs.is
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.claude/projects
+            ~/.codex/sessions
+          key: ai-ekip-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: ai-ekip-
+
+      - name: Claude ve Codex'i kur
+        if: steps.bak.outputs.is
+        env:
+          CODEX_AUTH_JSON: ${{ secrets.CODEX_AUTH_JSON }}
+        run: |
+          npm install -g --silent @anthropic-ai/claude-code @openai/codex
+          # Codex'in korumalı alanı kullanıcı ad alanlarına ihtiyaç duyar; Ubuntu bunu varsayılan olarak kısıtlar.
+          sudo sysctl -q -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          command -v bwrap >/dev/null || { sudo apt-get -qq update && sudo apt-get -qq install -y bubblewrap; }
+          mkdir -p ~/.codex && chmod 700 ~/.codex
+          echo 'cli_auth_credentials_store = "file"' > ~/.codex/config.toml
+          (umask 077; printf '%s' "$CODEX_AUTH_JSON" > ~/.codex/auth.json)
+          sha256sum ~/.codex/auth.json > "$RUNNER_TEMP/giris.sha"
+          codex login status
+
+      - name: Ekip çalışıyor
+        if: steps.bak.outputs.is
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          EKIP_PROJE: ${{ github.workspace }}/proje
+          EKIP_ANA_DAL: ${{ github.event.repository.default_branch }}
+        run: dotnet run -c Release --project ekip/runner
+
+      - name: Yenilenen ChatGPT girişini sakla
+        if: always() && steps.bak.outputs.is
+        env:
+          GH_TOKEN: ${{ secrets.EKIP_PAT }}
+        run: |
+          if [ -s ~/.codex/auth.json ] && ! sha256sum --status -c "$RUNNER_TEMP/giris.sha"; then
+            gh secret set CODEX_AUTH_JSON --repo "$GITHUB_REPOSITORY" < ~/.codex/auth.json
+          fi

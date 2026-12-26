@@ -1,0 +1,42 @@
+:root{color-scheme:light dark;--bg:#f4f5f7;--card:#fff;--ink:#1b1e24;--soft:#626a76;--line:#dde0e5;--me:#1f5fd0;--gpt:#0b7a5c;--claude:#b4502c;--codex:#6a48c2;--err:#b3261e}
+@media(prefers-color-scheme:dark){:root{--bg:#14161a;--card:#20242b;--ink:#eceef1;--soft:#9aa3b0;--line:#30353e;--me:#2f6fe0;--gpt:#4fc9a3;--claude:#ee9270;--codex:#b39bf5;--err:#ff8a80}}
+*{box-sizing:border-box}[hidden]{display:none!important}
+html,body{margin:0;height:100%;background:var(--bg);color:var(--ink);font:16px/1.42 -apple-system,system-ui,"Segoe UI",sans-serif;-webkit-text-size-adjust:100%}
+button,input,textarea{font:inherit;color:inherit}
+button{border:0;background:none;min-height:44px;padding:0 14px;border-radius:12px;cursor:pointer;touch-action:manipulation}
+.primary{background:var(--me);color:#fff;font-weight:600}button:disabled{opacity:.5}
+#app{position:fixed;inset:0;display:flex;flex-direction:column;padding-top:env(safe-area-inset-top)}
+header{display:flex;justify-content:space-between;padding:4px 6px}
+#projectBtn{font-size:18px;font-weight:650;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#stop{color:var(--err);font-weight:600}
+#tabs{display:flex;border-bottom:1px solid var(--line);padding:0 6px}
+#tabs button{flex:1;padding:0;border-radius:0;color:var(--soft);border-bottom:3px solid transparent}
+#tabs button[aria-selected=true]{color:var(--ink);font-weight:650;border-color:var(--c)}
+#tabs .new::after{content:"";display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--c);margin-left:5px;vertical-align:2px}
+#list{flex:1;overflow-y:auto;-webkit-overflow-scrolling:touch;padding:12px;overscroll-behavior:contain}
+.m{max-width:88%;width:fit-content;background:var(--card);border-radius:16px;padding:9px 13px;margin:0 0 10px;overflow-wrap:anywhere}
+.m .who{font-size:13px;font-weight:650;color:var(--c)}.m .who time{color:var(--soft);font-weight:400;margin-left:6px}
+.m .body{white-space:pre-wrap}.m a{color:inherit}
+.m pre{white-space:pre;overflow-x:auto;background:var(--bg);border-radius:8px;padding:9px;margin:6px 0;font:13px/1.4 ui-monospace,Consolas,monospace}
+.m.user{margin-left:auto;background:var(--me);color:#fff}.m.user pre{color:var(--ink)}
+.m.system{max-width:100%;margin-inline:auto;background:none;color:var(--soft);font-size:14px;text-align:center;padding:2px 10px}
+.m.error{border:1px solid var(--err)}
+.plan{margin-top:9px;border-top:1px solid var(--line);padding-top:9px}.plan p{margin:0 0 9px;white-space:pre-wrap;color:var(--soft);font-size:15px}
+.plan button{margin-right:6px}.plan .no{background:var(--bg)}
+.empty{color:var(--soft);text-align:center;padding:44px 22px}
+#status{padding:7px 16px;font-size:14px;color:var(--soft);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#status b{color:var(--c)}
+#composer{display:flex;gap:8px;align-items:flex-end;padding:8px 10px calc(8px + env(safe-area-inset-bottom));border-top:1px solid var(--line)}
+#text{flex:1;resize:none;max-height:140px;border:1px solid var(--line);background:var(--card);border-radius:20px;padding:10px 15px;min-height:44px}
+#composer button{width:44px;padding:0;border-radius:50%;font-size:20px}
+.a-ekip{--c:var(--ink)}.a-gpt{--c:var(--gpt)}.a-claude{--c:var(--claude)}.a-codex{--c:var(--codex)}
+#pair{min-height:100%;display:grid;place-items:center;padding:24px}
+form label{display:block;margin-bottom:6px}
+#pairForm{width:100%;max-width:320px}#pairForm input,#addForm input{width:100%;min-height:48px;padding:0 14px;border:1px solid var(--line);background:var(--card);border-radius:12px;margin-bottom:10px}
+#pairForm button,#addForm button{width:100%}
+.err{color:var(--err);min-height:1.4em}
+dialog{border:0;border-radius:18px;background:var(--bg);color:var(--ink);width:calc(100% - 28px);max-width:460px;padding:18px}
+dialog::backdrop{background:#0008}h2{margin:0 0 10px;font-size:20px}
+#projectList button{display:block;width:100%;text-align:left;background:var(--card);margin-bottom:8px}
+#projectList button[aria-current=true]{outline:2px solid var(--me)}#addForm{margin-top:16px}#closeProjects{width:100%}
+:focus-visible{outline:2px solid var(--me);outline-offset:2px}

@@ -1,0 +1,46 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>AI Ekip</title>
+<meta name="robots" content="noindex">
+<meta name="referrer" content="no-referrer">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="AI Ekip">
+<meta name="theme-color" content="#f4f5f7" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#14161a" media="(prefers-color-scheme: dark)">
+<link rel="apple-touch-icon" href="icon.png">
+<link rel="icon" href="icon.png">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<section id="pair" hidden>
+  <form id="pairForm">
+    <h1>AI Ekip</h1>
+    <label for="repo">GitHub projesi</label>
+    <input id="repo" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="kullanici/proje" required>
+    <label for="token">Telefon anahtarı</label>
+    <input id="token" type="password" autocomplete="current-password" placeholder="github_pat_…" required>
+    <button class="primary">Bağlan</button>
+    <p class="err" id="pairErr" role="alert"></p>
+  </form>
+</section>
+<main id="app" hidden>
+  <header>
+    <button id="projectBtn"><span id="projectName"></span></button>
+    <button id="stop" hidden>Durdur</button>
+  </header>
+  <nav id="tabs" role="tablist"></nav>
+  <div id="list" aria-live="polite"></div>
+  <div id="status" hidden></div>
+  <form id="composer">
+    <textarea id="text" rows="1" aria-label="Mesaj"></textarea>
+    <button class="primary" aria-label="Gönder">↑</button>
+  </form>
+</main>
+<script src="app.js"></script>
+</body>
+</html>

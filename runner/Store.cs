@@ -1,0 +1,203 @@
+using System.Net;
+using System.Net.Http.Json;
+using System.Text;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+
+public class EkipConfig
+{
+    static string Env(string n, string d) => Environment.GetEnvironmentVariable(n) is { Length: > 0 } v ? v : d;
+    public string Repo = Env("GITHUB_REPOSITORY", "");
+    public string Api = Env("GITHUB_API_URL", "https://api.github.com");
+    public string Web = Env("GITHUB_SERVER_URL", "https://github.com");
+    public string Token = Env("GITHUB_TOKEN", "");
+    public string Workspace = Env("EKIP_PROJE", Env("GITHUB_WORKSPACE", ""));
+    public string Temp = Env("RUNNER_TEMP", Path.GetTempPath());
+    public string DefaultBranch = Env("EKIP_ANA_DAL", "main");
+    public string ClaudeKomutu = Env("EKIP_CLAUDE", "claude");
+    public string CodexKomutu = Env("EKIP_CODEX", "codex");
+    public string GptModeli = Env("EKIP_GPT_MODELI", "gpt-6-luna");
+    public string ClaudeModeli = Env("EKIP_CLAUDE_MODELI", "");
+    public string CodexModeli = Env("EKIP_CODEX_MODELI", "");
+    public int AzamiAdim = int.Parse(Env("EKIP_AZAMI_ADIM", "30"));
+    public int AdimZamanAsimiDakika = 45;
+    public double BostaDakika = double.Parse(Env("EKIP_BOSTA_DAKIKA", "4"));
+    public double AzamiDakika = double.Parse(Env("EKIP_AZAMI_DAKIKA", "315"));
+}
+
+public class Message
+{
+    public string Channel = "", From = "", To = "", Text = "", Kind = "chat", Task = "";
+}
+
+public class TeamRun
+{
+    public string Goal { get; set; } = "";
+    public string State { get; set; } = "running"; // running | waiting | stopped | done
+    public int Steps { get; set; }
+    public string NextPrompt { get; set; } = "";
+    public bool Unreviewed { get; set; }  // Claude'un Codex'in henüz bakmadığı işi var
+    public List<string> Notes { get; set; } = [];
+}
+
+/// "AI Ekip · Ekip" konusunun gövdesinde saklanır; makine kapanınca kaybolmaz.
+public class Project
+{
+    public Dictionary<string, string> Sessions { get; set; } = [];
+    public TeamRun? Run { get; set; }
+    public string Branch { get; set; } = "";
+    public string ActiveAgent { get; set; } = "";
+    public string Activity { get; set; } = "";
+    public DateTimeOffset Alive { get; set; }
+
+    internal string Path = "";
+    internal readonly SemaphoreSlim Gate = new(1, 1);
+    internal CancellationTokenSource Cts = new();
+    internal int Busy;
+}
+
+public record Incoming(long Id, string Channel, string Text, bool Stop, long Decide, bool Approve);
+
+/// Yazışmaların ve durumun GitHub Issues üzerindeki hâli.
+public partial class Store
+{
+    public static readonly string[] Channels = ["ekip", "gpt", "claude", "codex"];
+    static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
+
+    readonly EkipConfig _cfg;
+    readonly HttpClient _http = new() { Timeout = TimeSpan.FromSeconds(30) };
+    readonly string _owner;
+    readonly Dictionary<string, int> _issues = [];
+    readonly HashSet<long> _seen = [];
+    readonly System.Threading.Channels.Channel<Func<Task>> _outbox = System.Threading.Channels.Channel.CreateUnbounded<Func<Task>>();
+    readonly Task _pump;
+    readonly DateTimeOffset _since = DateTimeOffset.UtcNow.AddDays(-2);
+    string? _etag;
+    int _stateQueued;
+
+    public Project Project { get; private set; } = new();
+
+    public Store(EkipConfig cfg)
+    {
+        _cfg = cfg;
+        _owner = cfg.Repo.Split('/')[0];
+        _http.BaseAddress = new Uri($"{cfg.Api.TrimEnd('/')}/repos/{cfg.Repo}/");
+        _http.DefaultRequestHeaders.Authorization = new("Bearer", cfg.Token);
+        _http.DefaultRequestHeaders.UserAgent.ParseAdd("ai-ekip");
+        _http.DefaultRequestHeaders.Accept.ParseAdd("application/vnd.github+json");
+        _pump = Task.Run(async () =>
+        {
+            await foreach (var job in _outbox.Reader.ReadAllAsync())
+                for (var i = 1; ; i++)
+                    try { await job(); break; }
+                    catch (Exception e) when (e is HttpRequestException or TaskCanceledException)
+                    {
+                        Console.WriteLine($"GitHub yazma hatası ({i}): {e.Message}");
+                        if (i == 5) break;
+                        await Task.Delay(TimeSpan.FromSeconds(3 * i));
+                    }
+        });
+    }
+
+    public async Task Load()
+    {
+        foreach (var i in await _http.GetFromJsonAsync<JsonElement[]>("issues?labels=ai-ekip&state=all&per_page=100") ?? [])
+        {
+            var ch = Array.Find(Channels, c => i.GetProperty("title").GetString() == Title(c));
+            if (ch == null || _issues.ContainsKey(ch)) continue;
+            _issues[ch] = i.GetProperty("number").GetInt32();
+            if (ch == "ekip" && StateMark().Match(i.GetProperty("body").GetString() ?? "") is { Success: true } m)
+                Project = JsonSerializer.Deserialize<Project>(m.Groups[1].Value, Json)!;
+        }
+        if (_issues.Count < Channels.Length) throw new Exception("AI Ekip konuları eksik. kurulum/kur.ps1 dosyasını yeniden çalıştırın.");
+        Project.Path = _cfg.Workspace;
+        Project.ActiveAgent = Project.Activity = "";
+    }
+
+    static string Title(string ch) => "AI Ekip · " + ch switch { "ekip" => "Ekip", "gpt" => "GPT", "claude" => "Claude", _ => "Codex" };
+
+    /// Sahibinin henüz işlenmemiş (👀 konmamış) yorumları, eskiden yeniye.
+    public async Task<List<Incoming>> Poll()
+    {
+        List<Incoming> found = [];
+        for (var page = 1; ; page++)
+        {
+            var req = new HttpRequestMessage(HttpMethod.Get,
+                $"issues/comments?since={_since:yyyy-MM-ddTHH:mm:ssZ}&sort=created&direction=desc&per_page=100&page={page}");
+            if (page == 1 && _etag != null) req.Headers.TryAddWithoutValidation("If-None-Match", _etag);
+            using var res = await _http.SendAsync(req);
+            if (res.StatusCode == HttpStatusCode.NotModified) return found;
+            res.EnsureSuccessStatusCode();
+            if (page == 1) _etag = res.Headers.ETag?.ToString();
+            var items = (await res.Content.ReadFromJsonAsync<JsonElement[]>())!;
+            foreach (var c in items)
+            {
+                var id = c.GetProperty("id").GetInt64();
+                if (c.GetProperty("user").GetProperty("login").GetString() != _owner) continue;
+                if (c.GetProperty("reactions").GetProperty("eyes").GetInt32() > 0 || _seen.Contains(id)) continue;
+                var number = int.Parse(c.GetProperty("issue_url").GetString()!.Split('/')[^1]);
+                var ch = _issues.FirstOrDefault(x => x.Value == number).Key;
+                if (ch == null) continue;
+                _seen.Add(id);
+                var body = c.GetProperty("body").GetString() ?? "";
+                var mark = Mark().Match(body);
+                var meta = mark.Success ? JsonDocument.Parse(mark.Groups[1].Value).RootElement : default;
+                bool Flag(string n) => mark.Success && meta.TryGetProperty(n, out var v) && v.ValueKind == JsonValueKind.True;
+                var decide = mark.Success && meta.TryGetProperty("decide", out var d) ? d.GetInt64() : 0;
+                found.Add(new(id, ch, Mark().Replace(body, "").Trim(), Flag("stop"), decide, Flag("approve")));
+            }
+            if (items.Length < 100) break;
+        }
+        found.Reverse();
+        return found;
+    }
+
+    public async Task Seen(long id) =>
+        (await _http.PostAsJsonAsync($"issues/comments/{id}/reactions", new { content = "eyes" })).EnsureSuccessStatusCode();
+
+    /// Onaylanan önerinin işi; yalnızca Actions'ın yazdığı öneri yorumundan okunur.
+    public async Task<string?> PlanTask(long commentId)
+    {
+        using var res = await _http.GetAsync($"issues/comments/{commentId}");
+        if (!res.IsSuccessStatusCode) return null;
+        var c = await res.Content.ReadFromJsonAsync<JsonElement>();
+        var m = Mark().Match(c.GetProperty("body").GetString() ?? "");
+        if (!m.Success || c.GetProperty("user").GetProperty("login").GetString() != "github-actions[bot]") return null;
+        var e = JsonDocument.Parse(m.Groups[1].Value).RootElement;
+        return e.GetProperty("kind").GetString() == "plan" ? e.GetProperty("task").GetString() : null;
+    }
+
+    public void Add(Message m)
+    {
+        var text = m.Text.Length > 50_000 ? m.Text[..50_000] + "\n…(kısaltıldı)" : m.Text;
+        // "@claude" gibi adlar GitHub'da gerçek kullanıcılara bildirim göndermesin.
+        text = text.Replace("@", "@\u200b");
+        var meta = JsonSerializer.Serialize(new { m.From, m.To, m.Kind, task = m.Task }, Json).Replace("--", "\\u002d\\u002d");
+        var head = m.Kind == "system" ? "" : $"**{Engine.Label(m.From)}{(m.To is "" or "user" ? "" : " → " + Engine.Label(m.To))}**\n\n";
+        var body = $"<!-- ai-ekip {meta} -->\n{head}{text}" + (m.Kind == "plan" ? "\n\n> " + m.Task.Replace("@", "@\u200b").Replace("\n", "\n> ") : "");
+        _outbox.Writer.TryWrite(async () =>
+            (await _http.PostAsJsonAsync($"issues/{_issues[m.Channel]}/comments", new { body })).EnsureSuccessStatusCode());
+    }
+
+    /// Durumu yazar; art arda gelen değişiklikler tek yazmada birleşir.
+    public void Changed()
+    {
+        if (Interlocked.Exchange(ref _stateQueued, 1) == 1) return;
+        _outbox.Writer.TryWrite(async () =>
+        {
+            Interlocked.Exchange(ref _stateQueued, 0);
+            string json;
+            lock (Project) { Project.Alive = DateTimeOffset.UtcNow; json = JsonSerializer.Serialize(Project, Json).Replace("--", "\\u002d\\u002d"); }
+            var body = $"AI Ekip bu konuyu yazışma ve durum için kullanıyor; gövdesini değiştirmeyin.\n\n<!-- ai-ekip-durum {json} -->";
+            (await _http.PatchAsJsonAsync($"issues/{_issues["ekip"]}", new { body })).EnsureSuccessStatusCode();
+        });
+    }
+
+    public async Task Continue() =>
+        (await _http.PostAsJsonAsync("actions/workflows/ai-ekip.yml/dispatches", new Dictionary<string, string> { ["ref"] = _cfg.DefaultBranch })).EnsureSuccessStatusCode();
+
+    public async Task Flush() { _outbox.Writer.Complete(); await _pump; }
+
+    [GeneratedRegex(@"<!-- ai-ekip (\{.*?\}) -->", RegexOptions.Singleline)] private static partial Regex Mark();
+    [GeneratedRegex(@"<!-- ai-ekip-durum (\{.*\}) -->", RegexOptions.Singleline)] private static partial Regex StateMark();
+}
