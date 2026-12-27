@@ -38,5 +38,6 @@ form label{display:block;margin-bottom:6px}
 dialog{border:0;border-radius:18px;background:var(--bg);color:var(--ink);width:calc(100% - 28px);max-width:460px;padding:18px}
 dialog::backdrop{background:#0008}h2{margin:0 0 10px;font-size:20px}
 #projectList button{display:block;width:100%;text-align:left;background:var(--card);margin-bottom:8px}
-#projectList button[aria-current=true]{outline:2px solid var(--me)}#addForm{margin-top:16px}#closeProjects{width:100%}
+#projectList button[aria-current=true]{outline:2px solid var(--me)}#projectList small{float:right;color:var(--soft)}#addForm{margin-top:12px}#closeProjects,#unlink{width:100%}#unlink{color:var(--err)}
+.older{display:block;margin:0 auto 10px;color:var(--soft);font-size:14px}#projectBtn::after{content:" ▾";color:var(--soft)}
 :focus-visible{outline:2px solid var(--me);outline-offset:2px}

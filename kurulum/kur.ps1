@@ -1,5 +1,5 @@
 ﻿# AI Ekip kurulumu: bir kez calistirilir. Sifre ve anahtarlar yalnizca GitHub'in sifreli Secrets bolumune gider.
-param([string]$Proje = 'mervemutlu/binance', [switch]$YalnizGiris)
+param([string]$Proje = 'mervemutlu/binance', [switch]$YalnizGiris, [switch]$KoduGuncelle)
 $ErrorActionPreference = 'Stop'
 $sahip, $ad = $Proje -split '/'
 $kod = "$sahip/ai-ekip"
@@ -32,13 +32,16 @@ if (-not $bilgi.private) { throw 'Bu proje herkese açık. Yazışmalar ve ChatG
 if ($YalnizGiris) { return }
 
 Write-Step "Uygulama kodu ($kod)"
-if (-not (Test-Gh api "repos/$kod")) {
+$kodVar = Test-Gh api "repos/$kod"
+if (-not $kodVar) {
     Write-Host 'Telefon ekranı ücretsiz yayınlansın diye HERKESE AÇIK bir ai-ekip deposu oluşturulacak.'
     Write-Host 'İçinde yalnızca uygulama kodu olur; projeniz, yazışmalarınız ve anahtarlarınız olmaz.'
     if ((Read-Host 'Oluşturulsun mu? (e/h)') -ne 'e') { throw 'Vazgeçildi.' }
     gh repo create $kod --public | Out-Null
     Assert-Ok 'ai-ekip deposu oluşturulamadı.'
 }
+# Uygulama kodu bütün projeler için ortaktır; yeni proje eklerken yayındaki kodun üzerine yazılmaz.
+if (-not $kodVar -or $KoduGuncelle) {
 $gecici = Join-Path $env:TEMP ('ai-ekip-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory $gecici | Out-Null
 try {
@@ -53,6 +56,7 @@ try {
 finally {
     Remove-Item Env:GIT_CONFIG_COUNT, Env:GIT_CONFIG_KEY_0, Env:GIT_CONFIG_VALUE_0 -ErrorAction SilentlyContinue
     Remove-Item -Recurse -Force $gecici
+}
 }
 if (-not (Test-Gh api "repos/$kod/pages")) {
     gh api -X POST "repos/$kod/pages" -f 'source[branch]=main' -f 'source[path]=/docs' | Out-Null
@@ -92,9 +96,11 @@ try {
 finally { $env:CODEX_HOME = $eski; Remove-Item -Recurse -Force $ch }
 
 Write-Step 'GitHub anahtarları'
-Write-Host "Açılan sayfada İKİ ayrı anahtar oluşturacaksınız. İkisinde de: Only select repositories > $ad"
-Write-Host '  1) Ad: ekip-makine   Repository permissions: Secrets = Read and write'
+Write-Host "Açılan sayfada anahtar oluşturacaksınız. Only select repositories > $ad"
+Write-Host "  1) Ad: ekip-makine-$ad   Repository permissions: Secrets = Read and write"
 Write-Host '  2) Ad: ekip-telefon  Repository permissions: Issues = Read and write'
+Write-Host "     ekip-telefon zaten varsa yenisini oluşturmayın: github.com/settings/personal-access-tokens > ekip-telefon > Edit"
+Write-Host "     ile depo listesine $ad ekleyin. Regenerate demeyin; telefondaki anahtar aynı kalır."
 Start-Process 'https://github.com/settings/personal-access-tokens/new'
 Write-Host 'ekip-makine anahtarını yapıştırıp Enter''a basın (yazı görünmez):'
 gh secret set EKIP_PAT --repo $Proje; Assert-Ok 'Anahtar kaydedilemedi.'
@@ -110,4 +116,4 @@ Assert-Ok "Çalışma dosyası $dal dalına eklenemedi."
 
 Write-Host "`nKurulum bitti." -ForegroundColor Green
 Write-Host "iPhone'da Safari'den açın: https://$sahip.github.io/ai-ekip/"
-Write-Host "Proje: $Proje   Anahtar: ekip-telefon"
+Write-Host "Uygulamada üstteki proje adına dokunup $Proje projesini seçin."

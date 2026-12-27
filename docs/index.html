@@ -41,6 +41,18 @@
     <button class="primary" aria-label="Gönder">↑</button>
   </form>
 </main>
+<dialog id="projects" aria-labelledby="projTitle">
+  <h2 id="projTitle">Projeler</h2>
+  <div id="projectList"></div>
+  <p class="err" id="projErr" role="status"></p>
+  <form id="addForm">
+    <label for="addRepo">Başka proje aç</label>
+    <input id="addRepo" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="kullanici/proje">
+    <button class="primary">Aç</button>
+  </form>
+  <button id="closeProjects">Kapat</button>
+  <button id="unlink">Bu telefondan çıkış yap</button>
+</dialog>
 <script src="app.js"></script>
 </body>
 </html>
