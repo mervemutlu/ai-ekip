@@ -27,6 +27,7 @@ while (true)
             }
             else if (m.Text != "") engine.UserMessage(m.Channel, m.Text, m.Id);
         }
+        engine.KotaUyan();
         if (first) { first = false; engine.ResumeIfInterrupted(); store.Changed(); }
     }
     catch (Exception e) when (e is HttpRequestException or TaskCanceledException)

@@ -1,0 +1,43 @@
+name: AI Ekip beklemesi
+# Kullanım sınırı yüzünden duran ekibi zamanı gelince uyandırır. Bekleyen kalmayınca kendini kapatır,
+# ekip yeniden durunca açar; böylece boşuna GitHub süresi harcanmaz.
+on:
+  schedule:
+    - cron: '9,39 * * * *'
+  workflow_dispatch:
+
+permissions:
+  issues: read
+  actions: write
+
+concurrency:
+  group: ai-ekip-bekle
+  cancel-in-progress: false
+
+jobs:
+  bekle:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Zamanı geleni uyandır
+        env:
+          GH_TOKEN: ${{ github.token }}
+          R: ${{ github.repository }}
+          DAL: ${{ github.event.repository.default_branch }}
+        run: |
+          bekleyen() {
+            gh api --paginate "repos/$R/issues?state=all&per_page=100" --jq '.[] | select(.title | startswith("AI Ekip · Ekip")) | .labels[0].name as $e | (.body // "") | capture("\"kotaBekle\":\"(?<t>[^\"]+)\"") | "\(.t) \($e)"'
+          }
+          liste=$(bekleyen)
+          if [ -z "$liste" ]; then
+            gh api -X PUT "repos/$R/actions/workflows/ai-ekip-bekle.yml/disable"
+            sleep "${ARA:-30}"
+            # Tam bu sırada duran ekip olduysa yeniden aç.
+            if [ -n "$(bekleyen)" ]; then gh api -X PUT "repos/$R/actions/workflows/ai-ekip-bekle.yml/enable"; fi
+            echo "Bekleyen ekip yok."; exit 0
+          fi
+          while read -r zaman etiket; do
+            if [ "$(date -d "$zaman" +%s)" -le "$(date +%s)" ]; then
+              gh workflow run ai-ekip.yml --repo "$R" --ref "$DAL" -f etiket="$etiket"; echo "Uyandırıldı: $etiket"
+            else echo "Zamanı gelmedi: $etiket $zaman"; fi
+          done <<< "$liste"

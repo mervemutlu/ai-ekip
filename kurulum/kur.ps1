@@ -105,7 +105,7 @@ gh secret set EKIP_PAT --repo $Proje; Assert-Ok 'Anahtar kaydedilemedi.'
 Write-Host 'ekip-telefon anahtarını buraya YAZMAYIN; telefondaki uygulamaya gireceksiniz.'
 
 Write-Step "Çalışma dosyası ($Proje)"
-foreach ($dosya in 'ai-ekip.yml', 'ai-ekip-giris.yml') {
+foreach ($dosya in 'ai-ekip.yml', 'ai-ekip-giris.yml', 'ai-ekip-bekle.yml') {
 $yol = "repos/$Proje/contents/.github/workflows/$dosya"
 $icerik = [Convert]::ToBase64String([IO.File]::ReadAllBytes("$PSScriptRoot\$dosya"))
 $ek = @()

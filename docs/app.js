@@ -94,6 +94,7 @@ function chrome() {
   const s = $('status'); s.replaceChildren(); s.hidden = false; s.className = '';
   if (active) { s.className = 'a-' + state.activeAgent; s.append(el('b', '', names[state.activeAgent]), ' · ' + state.activity); }
   else if (pending) s.append('GitHub\'daki bilgisayar hazırlanıyor, ilk yanıt 1-2 dakika sürebilir…');
+  else if (run === 'waiting' && state.kotaBekle) s.append('Kullanım sınırı bekleniyor · ' + new Date(state.kotaBekle).toLocaleTimeString('tr', { hour: '2-digit', minute: '2-digit' }) + ' gibi yeniden bakılacak');
   else if (run === 'waiting') s.append('Ekip sizi bekliyor');
   else s.hidden = true;
   $('text').placeholder = run === 'running' && tab === 'ekip' ? 'Çalışan ekibe not bırak' : holders[tab];

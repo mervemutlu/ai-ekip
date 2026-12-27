@@ -26,6 +26,10 @@ public class EkipConfig
     public string GptDikkat = Env("EKIP_GPT_DIKKAT", "high"); // düşünme düzeyi: low, medium, high
     public string ClaudeModeli = Env("EKIP_CLAUDE_MODELI", "");
     public string CodexModeli = Env("EKIP_CODEX_MODELI", "");
+    public double KotaDur = double.Parse(Env("EKIP_KOTA_DUR", "80"));       // biri buna gelince hepsi durur
+    public double KotaDevam = double.Parse(Env("EKIP_KOTA_DEVAM", "50"));   // hepsi bunun altına inince sürer
+    public double KotaHafta = double.Parse(Env("EKIP_KOTA_HAFTA", "95"));   // Claude'un haftalık hakkı hiç aşılmasın
+    public double KotaDakika = double.Parse(Env("EKIP_KOTA_DAKIKA", "60"));
     public int AzamiAdim = int.Parse(Env("EKIP_AZAMI_ADIM", "30"));
     public double SessizlikDakika = double.Parse(Env("EKIP_SESSIZLIK_DAKIKA", "60"));
     public double BostaDakika = double.Parse(Env("EKIP_BOSTA_DAKIKA", "4"));
@@ -76,6 +80,8 @@ public class Project
     public const int LongJob = 300; // bundan uzun kullanıcı mesajı iş tanımı sayılır
     public const string Extra = "EK İŞ:"; // asıl işin yerine geçmeyen ek istek
     internal string MainJob => Jobs.LastOrDefault(j => j.Length > LongJob && !j.StartsWith(Extra)) ?? Jobs.LastOrDefault() ?? "";
+    public DateTimeOffset? KotaBekle { get; set; } // doluysa ekip kullanım sınırı için durdu; yeniden bakılacak zaman
+    public string ChatGpt { get; set; } = "";      // "": kullanılıyor, "dolu"/"okunamadı": GPT ve Codex'in işini Claude yapıyor
     public string Branch { get; set; } = "";
     public string ActiveAgent { get; set; } = "";
     public string Activity { get; set; } = "";
@@ -333,6 +339,10 @@ public partial class Store
 
     public async Task Continue() =>
         (await _http.PostAsJsonAsync("actions/workflows/ai-ekip.yml/dispatches", new { @ref = _cfg.MerkezDal, inputs = new { etiket = _cfg.Etiket } })).EnsureSuccessStatusCode();
+
+    /// Saat başı bakan görevi açar; bekleyen kalmayınca görev kendini kapatır.
+    public async Task KotaGoreviAc() =>
+        (await _http.PutAsync("actions/workflows/ai-ekip-bekle.yml/enable", null)).EnsureSuccessStatusCode();
 
     public async Task Flush() { _outbox.Writer.Complete(); await _pump; }
 

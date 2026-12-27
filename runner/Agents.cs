@@ -3,7 +3,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 
-public record AgentResult(bool Ok, string Text, string? Session, bool Stalled = false);
+public record AgentResult(bool Ok, string Text, string? Session, bool Stalled = false, bool Kota = false);
 
 public static class Proc
 {
@@ -25,7 +25,7 @@ public static class Proc
     }
 
     public static async Task<(int Code, string Err)> Run(string cmd, IEnumerable<string> args, string dir,
-        string? stdin, Action<string> onLine, CancellationToken ct, Dictionary<string, string>? env = null)
+        string? stdin, Action<string> onLine, CancellationToken ct, Dictionary<string, string>? env = null, Task? acikTut = null)
     {
         var psi = new ProcessStartInfo(Resolve(cmd))
         {
@@ -50,7 +50,8 @@ public static class Proc
         try
         {
             if (stdin != null) await p.StandardInput.WriteAsync(stdin);
-            p.StandardInput.Close();
+            if (acikTut != null) { await p.StandardInput.FlushAsync(); _ = acikTut.ContinueWith(_ => { try { p.StandardInput.Close(); } catch { } }); }
+            else p.StandardInput.Close();
         }
         catch (IOException) { /* süreç erken kapandı; hatası stderr'de */ }
         while (await p.StandardOutput.ReadLineAsync() is { } line) onLine(line);
@@ -74,6 +75,11 @@ public static class Proc
 
 public partial class Agents(EkipConfig cfg)
 {
+    public readonly Kota Kota = new(cfg);
+
+    /// ChatGPT hakkı dolunca GPT ve Codex'in işini Claude yapar; sohbet hafızası ayrı tutulur.
+    public static string Yapan(Project p, string agent) => agent != "claude" && p.ChatGpt != "" ? agent + "@claude" : agent;
+
     const string Schema = """
     {"type":"object","additionalProperties":false,
      "required":["message","action","to","task","order_quote"],
@@ -92,25 +98,34 @@ public partial class Agents(EkipConfig cfg)
     Gizli anahtarları depoya yazma.
     """;
 
-    public async Task<AgentResult> Ask(Project p, string agent, string prompt, Action<string> activity, Action<string> onSession, CancellationToken ct)
+    public async Task<AgentResult> Ask(Project p, string agent, string prompt, Action<string> activity, Action<string> onSession, CancellationToken ct, Func<bool>? kotaDoldu = null)
     {
+        var yapan = Yapan(p, agent);
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        // Uzun bir adımın ortasında sınır aşılırsa adım bitmesini beklemeden kesilir.
+        var kota = false;
+        void Bak() { if (kotaDoldu?.Invoke() == true) { kota = true; try { timeout.Cancel(); } catch (ObjectDisposedException) { } } }
+        Kota.Degisti += Bak;
+        using var bitti = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        if (kotaDoldu != null && yapan is "gpt" or "codex")
+            _ = Task.Run(async () => { try { while (true) { await Task.Delay(TimeSpan.FromMinutes(5), bitti.Token); await Kota.ChatGptOku(true, bitti.Token); } } catch (Exception) { } });
         // Toplam süre sınırı yok: çıktı geldikçe sayaç sıfırlanır, yalnızca donan süreç kesilir.
         void Alive() { try { timeout.CancelAfter(TimeSpan.FromMinutes(cfg.SessizlikDakika)); } catch (ObjectDisposedException) { } }
         Alive();
         try
         {
             string? session;
-            lock (p) session = p.Sessions.GetValueOrDefault(agent);
+            lock (p) session = p.Sessions.GetValueOrDefault(yapan);
             var r = await Once(session);
             // Önbellek silinmişse eski oturum bulunamaz; yeni oturumla sürdür.
             if (!r.Ok && session != null && Lost().IsMatch(r.Text)) r = await Once(null);
             return r;
 
-            Task<AgentResult> Once(string? s) => agent == "claude"
-                ? Claude(p.Path, s, prompt, activity, onSession, Alive, timeout.Token)
+            Task<AgentResult> Once(string? s) => yapan is not ("gpt" or "codex")
+                ? Claude(p.Path, yapan, s, prompt, activity, onSession, Alive, timeout.Token)
                 : Codex(p.Path, agent == "gpt", s, prompt, activity, onSession, Alive, timeout.Token);
         }
+        catch (OperationCanceledException) when (kota && !ct.IsCancellationRequested) { return new(false, "Kullanım sınırı", null, Kota: true); }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
             return new(false, $"{cfg.SessizlikDakika:0.#} dakika boyunca hiç yanıt gelmediği için kesildi.", null, true);
@@ -119,14 +134,21 @@ public partial class Agents(EkipConfig cfg)
         {
             return new(false, e.Message, null);
         }
+        finally { Kota.Degisti -= Bak; bitti.Cancel(); }
     }
 
-    async Task<AgentResult> Claude(string dir, string? session, string prompt, Action<string> activity, Action<string> onSession, Action alive, CancellationToken ct)
+    async Task<AgentResult> Claude(string dir, string yapan, string? session, string prompt, Action<string> activity, Action<string> onSession, Action alive, CancellationToken ct)
     {
         List<string> args = ["-p", "--output-format", "stream-json", "--verbose",
             "--permission-mode", "auto", "--permission-prompts", "none",
             "--disallowedTools", "Bash(codex *),PowerShell(codex *)",
-            "--append-system-prompt", ClaudeRole];
+            "--append-system-prompt", yapan switch
+            {
+                "gpt@claude" => "Ekibin proje yöneticisi rolünü GPT'nin yerine geçici olarak üstlendin. Dosya değiştirmezsin.",
+                "codex@claude" => "Ekibin analist ve test uzmanı rolünü Codex'in yerine geçici olarak üstlendin. Yazılımcının işini onaylamak için değil, hata bulmak için incele; testleri kendin çalıştır. Diğer yapay zekâları çalıştırma.",
+                _ => ClaudeRole
+            }];
+        if (yapan == "gpt@claude") args.AddRange(["--json-schema", Schema, "--tools", "Read,Grep,Glob"]);
         if (cfg.ClaudeModeli != "") args.AddRange(["--model", cfg.ClaudeModeli]);
         if (session != null) args.AddRange(["--resume", session]);
 
@@ -143,8 +165,9 @@ public partial class Agents(EkipConfig cfg)
                     foreach (var c in parts.EnumerateArray())
                         if (Str(c, "type") == "tool_use") activity(Describe(c));
                     break;
+                case "rate_limit_event": Kota.ClaudeOlayi(e); break;
                 case "result":
-                    result = Str(e, "result");
+                    result = e.TryGetProperty("structured_output", out var so) && so.ValueKind == JsonValueKind.Object ? so.GetRawText() : Str(e, "result");
                     isError = e.TryGetProperty("is_error", out var ie) && ie.ValueKind == JsonValueKind.True;
                     break;
             }

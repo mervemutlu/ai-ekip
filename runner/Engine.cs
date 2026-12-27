@@ -54,6 +54,7 @@ public partial class Engine(Store store, Agents agents, EkipConfig cfg)
     - ask_user: yalnızca kullanıcısız ilerlemek imkânsızsa (gizli anahtar, ödeme, geri alınamaz karar). Diğer kararları kendin ver.
     Kullanıcıya "hangi iş" diye ASLA sorma: iş aşağıda yazılı. Bir makineden diğerine geçince ya da "devam" denince: önce ekibin son yazışmalarından hangi aşamaların bittiğini belirle, bitmiş aşamayı TEKRARLATMA, yarım kalan ya da sıradaki ilk adımı assign ile ver.
     Çalışma klasörünün sana salt okunur olması normaldir ve engel değildir: dosya değiştirmeyi Claude, komut ve test çalıştırmayı Codex yapabilir. Bunlar için kullanıcıya sorma, assign kullan.
+    Claude, Codex ve GPT ekip oturumlarının kullanımını ölçme, %80'de durma, saatte bir bakma ve %50'nin altında sürdürme kuralını bu ekibi çalıştıran sistem uyguluyor. Bunu proje kodunda arama, eksik ya da engel sayma, kullanıcıya sorma; aşamanın geri kalanı bittiyse sonrakine geç.
     Kodlama Claude'un, inceleme/test/güvenlik Codex'in işi. Commit ve push'u sistem yapıyor, görev olarak verme.
     """;
 
@@ -134,6 +135,7 @@ public partial class Engine(Store store, Agents agents, EkipConfig cfg)
             p.Cts.Cancel();
             p.Cts = new();
             if (p.Run is { State: "running" or "waiting" }) p.Run.State = "stopped";
+            p.KotaBekle = null;
         }
         System("Durduruldu.");
         store.Changed();
@@ -177,6 +179,7 @@ public partial class Engine(Store store, Agents agents, EkipConfig cfg)
 
     async Task Direct(string agent, string text, long id, CancellationToken ct)
     {
+        if (await SohbetDolu(agent, ct)) return;
         var past = "\nBu sekmedeki önceki yazışmalar (bilgi için):\n" + await store.Recent(agent, 14, id);
         if (agent == "gpt") past += await TeamStatus();
         var prompt = agent switch
@@ -185,7 +188,13 @@ public partial class Engine(Store store, Agents agents, EkipConfig cfg)
             "codex" => CodexRole + Safety + past + "\n\n" + WorkerDirect + text,
             _ => Safety + past + "\n\n" + WorkerDirect + text
         };
-        var r = await Call(agent, prompt, ct);
+        var r = await Call(agent, prompt, ct, () => Dolu(cfg.KotaDur).Length > 0);
+        if (r.Kota)
+        {
+            if (agent != "gpt") await CommitAndPush(agent, text, agent, ct);
+            SohbetUyar(agent, Dolu(cfg.KotaDur), "Yanıt yarıda kesildi, yapılan kısım kaydedildi.");
+            return;
+        }
         if (!r.Ok)
         {
             Error(agent, agent, r.Text);
@@ -227,7 +236,7 @@ public partial class Engine(Store store, Agents agents, EkipConfig cfg)
     async Task<string> TeamStatus()
     {
         if (p.Run is not { } run) return JobList() + "\n\nEkipte bugüne kadar verilmiş iş yok.";
-        var state = run.State switch { "running" => "sürüyor", "waiting" => "duraklatıldı, kullanıcıyı bekliyor", "done" => "tamamlandı", _ => "durduruldu" };
+        var state = run.State switch { "running" => "sürüyor", "waiting" => p.KotaBekle is { } k ? $"kullanım sınırı yüzünden durdu, saat {Saat(k)} gibi yeniden bakılıp %{cfg.KotaDevam:0} altına inince kendiliğinden sürecek" : "duraklatıldı, kullanıcıyı bekliyor", "done" => "tamamlandı", _ => "durduruldu" };
         var now = p.ActiveAgent is "claude" or "codex" ? $" Şu an çalışan: {Label(p.ActiveAgent)} ({p.Activity})." : "";
         return JobList() + $"\n\nEKİPTEKİ İŞ\nDurum: {state}.{now}\nİşin tanımı:\n{run.Goal}\n\nEkibin son yazışmaları:\n{await store.Recent("ekip", 26)}";
     }
@@ -271,7 +280,7 @@ public partial class Engine(Store store, Agents agents, EkipConfig cfg)
             var prompt = GptRole + Safety + GptTeam + JobList() + "\n\nBu çalışma başlarken yazdığın özet (işin kendisi kullanıcının sözleridir; ikisi çelişirse kullanıcının sözleri geçerlidir. 'Bu aşamada yapma' gibi sınırlar o aşama bitince kalkar):\n" + run.Goal + past + "\n\nŞimdi:\n" + run.NextPrompt;
             if (notes.Count > 0) prompt += "\n\nKullanıcının yeni notu:\n" + string.Join("\n", notes);
 
-            var g = await Call("gpt", prompt, ct);
+            if (await TeamCall(run, "gpt", prompt, ct) is not { } g) { run.Steps--; return; }
             past = "";
             if (!g.Ok) { Error("ekip", "gpt", g.Text); Pause(run, "GPT yanıt veremediği için iş duraklatıldı. Sorun geçince \"devam\" yazın."); return; }
             lock (p) run.Notes.RemoveRange(0, notes.Count);
@@ -315,19 +324,26 @@ public partial class Engine(Store store, Agents agents, EkipConfig cfg)
         if (run.Reports.TryGetValue(other, out var report))
             prompt += $"\n\n{Label(other)} ekip arkadaşının son raporu (tam metin, bilgi için; yapacağın iş yukarıdaki görevdir):\n{report}";
         // Makine bu adımın ortasında değişirse GPT neyin yarım kaldığını bilsin.
-        run.NextPrompt = $"Sistem: {Label(worker)} şu görevi yaparken makine değişti. Yarım iş dala kaydedildi. Görevi kaldığı yerden sürdürmesi için yeniden ver:\n{task}";
+        run.NextPrompt = $"Sistem: {Label(worker)} şu görevi yaparken iş yarıda kaldı (makine değişti ya da kullanım sınırı beklendi). Yarım iş dala kaydedildi. Görevi kaldığı yerden sürdürmesi için yeniden ver:\n{task}";
         // Çalışanlar işi yalnızca GPT'nin özetinden değil, kullanıcının kendi sözlerinden de bilsin.
         string job; lock (p) job = p.MainJob;
         if (job != "") prompt += "\n\nKULLANICININ ASIL İSTEĞİ (kendi sözleri; bağlam ve şartlar için. Şu an yapacağın iş yalnızca yukarıdaki görevdir, ama bu şartlarla çelişme):\n" + job;
+        async Task<bool> Yarim()
+        {
+            if (await CommitAndPush(worker, run.Goal, "ekip", ct) && worker == "claude") run.Unreviewed = true;
+            store.Changed();
+            return false;
+        }
         var stalls = 0;
         for (var help = 0; ; help++)
         {
-            var r = await Call(worker, prompt, ct);
+            if (await TeamCall(run, worker, prompt, ct) is not { } r) return await Yarim();
             while (r.Stalled && stalls++ < 2)
             {
                 await CommitAndPush(worker, run.Goal, "ekip", ct);
                 System($"{Label(worker)} {r.Text} Yarım iş kaydedildi, kaldığı yerden sürüyor.");
-                r = await Call(worker, role + WorkerTeam + "\nÖnceki denemen yanıt vermeyince kesildi; dosyalardaki işin duruyor. Uzun süren komutları parçalara böl. Kaldığın yerden sürdür.\nGörev:\n" + task, ct);
+                if (await TeamCall(run, worker, role + WorkerTeam + "\nÖnceki denemen yanıt vermeyince kesildi; dosyalardaki işin duruyor. Uzun süren komutları parçalara böl. Kaldığın yerden sürdür.\nGörev:\n" + task, ct) is not { } again) return await Yarim();
+                r = again;
             }
             if (!r.Ok)
             {
@@ -353,12 +369,12 @@ public partial class Engine(Store store, Agents agents, EkipConfig cfg)
 
             Say("ekip", worker, helper, r.Text);
             var question = $"Ekip arkadaşın {Label(worker)} destek istiyor. Yalnızca soruyu yanıtla:\n{ask.Groups[2].Value}";
-            var a = await Call(helper, helper switch
+            if (await TeamCall(run, helper, helper switch
             {
                 "gpt" => GptRole + "[KANAL: ekip desteği] action=reply kullan, yanıtını message alanına yaz.\n" + question,
                 "codex" => CodexRole + "[KANAL: ekip desteği] Dosya değiştirme.\n" + question,
                 _ => "[KANAL: ekip desteği] Dosya değiştirme.\n" + question
-            }, ct);
+            }, ct) is not { } a) return await Yarim();
             var answer = !a.Ok ? "Destek alınamadı: " + a.Text : helper == "gpt" ? ParseDecision(a.Text).Message : a.Text;
             if (a.Ok) Say("ekip", helper, worker, answer); else Error("ekip", helper, a.Text);
             prompt = role + WorkerTeam + $"\n{Label(helper)} yanıtladı:\n{answer}\n\nGörevine devam et.";
@@ -406,16 +422,110 @@ public partial class Engine(Store store, Agents agents, EkipConfig cfg)
 
     // ---------- ortak ----------
 
-    async Task<AgentResult> Call(string agent, string prompt, CancellationToken ct)
+    // ---------- kullanım sınırı ----------
+
+    static string Saat(DateTimeOffset t) => t.ToOffset(TimeSpan.FromHours(3)).ToString("HH:mm");
+    static string Yaz(IEnumerable<Pencere> w) => string.Join(", ", w.Select(x => $"{x.Ad} %{x.Yuzde:0}"));
+
+    /// Çalışmayı durduran pencereler. Kural oturum yüzdesinedir; ChatGPT devre dışıysa onunkine bakılmaz.
+    Pencere[] Dolu(double sinir) => [.. agents.Kota.Oku("Claude").Concat(p.ChatGpt == "" ? agents.Kota.Oku("ChatGPT") : [])
+        .Where(w => w.Oturum ? w.Yuzde >= sinir : w.Kim == "Claude" && w.Yuzde >= cfg.KotaHafta)];
+
+    /// ChatGPT'nin uzun (aylık) hakkı dolduysa GPT ve Codex'in işini Claude'a verir, yenilenince geri alır.
+    async Task ChatGptBak(CancellationToken ct)
     {
+        var okundu = await agents.Kota.ChatGptOku(false, ct);
+        var uzun = agents.Kota.Oku("ChatGPT").Where(w => !w.Oturum).ToArray();
+        string eski, yeni;
+        lock (p)
+        {
+            eski = p.ChatGpt;
+            var sinir = eski == "dolu" ? cfg.KotaDevam : cfg.KotaDur;
+            yeni = p.ChatGpt = !okundu ? (eski == "" ? "okunamadı" : eski) : uzun.Any(w => w.Yuzde >= sinir) ? "dolu" : "";
+        }
+        if (eski == yeni) return;
+        System(yeni == "" ? "ChatGPT yeniden kullanılabiliyor; GPT ve Codex işlerinin başına döndü."
+            : (yeni == "dolu" ? Yaz(uzun) + $" oldu ({uzun.Max(w => w.Sifirlanir).ToOffset(TimeSpan.FromHours(3)):dd.MM.yyyy} tarihinde yenilenecek)." : "ChatGPT kullanım yüzdesi okunamadı.")
+              + " O zamana kadar GPT ve Codex'in işini Claude yapıyor.");
+        store.Changed();
+    }
+
+    /// Biri %80'e geldiyse ekibi durdurur; durmuşsa hepsi %50'nin altına inmeden başlatmaz. Durduysa true.
+    async Task<bool> KotaDurdur(TeamRun run, CancellationToken ct)
+    {
+        await ChatGptBak(ct);
+        var bekliyordu = p.KotaBekle != null;
+        var okundu = await agents.Kota.ClaudeOku(bekliyordu ? 0 : 20, ct);
+        var dolu = Dolu(bekliyordu ? cfg.KotaDevam : cfg.KotaDur);
+        if (okundu && dolu.Length == 0)
+        {
+            if (!bekliyordu) return false;
+            lock (p) p.KotaBekle = null;
+            System($"{Yaz(agents.Kota.Oku("Claude").Concat(p.ChatGpt == "" ? agents.Kota.Oku("ChatGPT") : []).Where(w => w.Oturum))}. Kullanım sınırın altına indi, ekip kaldığı yerden sürüyor.");
+            store.Changed();
+            return false;
+        }
+        // Kullanıcı beklerken yazdıysa saatlik kontrol ileri atılmaz.
+        var sonra = p.KotaBekle is { } k && k > DateTimeOffset.UtcNow ? k : DateTimeOffset.UtcNow.AddMinutes(cfg.KotaDakika);
+        lock (p) p.KotaBekle = sonra;
+        Pause(run, (okundu ? Yaz(dolu) + (bekliyordu ? ", henüz yeterince düşmedi." : " oldu; üçü de durdu.") : "Claude'un kullanım yüzdesi okunamadı; tahminle devam edilmiyor.")
+            + Sifirlanma(dolu) + $" Saat {Saat(sonra)} gibi yeniden bakılacak, %{cfg.KotaDevam:0}'nin altına inince ekip kendiliğinden sürecek.");
+        try { await store.KotaGoreviAc(); }
+        catch (HttpRequestException e) { Error("ekip", "system", "Saatlik kontrol açılamadı, ekip kendiliğinden başlamayabilir: " + e.Message); }
+        return true;
+    }
+
+    /// Claude oturumunun ve sınırı aşan diğer pencerelerin sıfırlanma zamanı.
+    string Sifirlanma(Pencere[] dolu) => string.Concat(agents.Kota.Oku("Claude").Where(w => w.Oturum).Concat(dolu).DistinctBy(w => w.Ad)
+        .Where(w => w.Sifirlanir > DateTimeOffset.UtcNow)
+        .Select(w => $" {w.Ad} {w.Sifirlanir.ToOffset(TimeSpan.FromHours(3)):dd.MM.yyyy HH:mm} tarihinde sıfırlanacak."));
+
+    /// Kullanıcı bir sekmeye yazınca o anda bakılır; sınır aşıldıysa yapay zekâ çalıştırılmadan haber verilir.
+    async Task<bool> SohbetDolu(string kanal, CancellationToken ct)
+    {
+        await ChatGptBak(ct);
+        await agents.Kota.ClaudeOku(2, ct);
+        var dolu = Dolu(cfg.KotaDur);
+        if (dolu.Length > 0) SohbetUyar(kanal, dolu, "Mesajınız çalıştırılmadı.");
+        return dolu.Length > 0;
+    }
+    void SohbetUyar(string kanal, Pencere[] dolu, string sonuc) => store.Add(new Message
+    {
+        Channel = kanal, From = "system", Kind = "system",
+        Text = $"Kullanım sınırı aşıldı: {Yaz(dolu)}.{Sifirlanma(dolu)} {sonuc} Kullanım %{cfg.KotaDur:0}'in altına inince yeniden yazın."
+    });
+
+    /// Ekip işinde her çağrı buradan geçer. Sınır yüzünden durulduysa null.
+    async Task<AgentResult?> TeamCall(TeamRun run, string agent, string prompt, CancellationToken ct)
+    {
+        if (await KotaDurdur(run, ct)) return null;
+        var r = await Call(agent, prompt, ct, () => Dolu(cfg.KotaDur).Length > 0);
+        if (!r.Kota) return r;
+        await KotaDurdur(run, ct);
+        return null;
+    }
+
+    /// Bekleme süresi dolduysa yeniden bakar; uygunsa iş sürer.
+    public void KotaUyan()
+    {
+        lock (p)
+        {
+            if (p.KotaBekle is not { } t || t > DateTimeOffset.UtcNow || p.Run is not { State: "waiting" } r) return;
+            r.State = "running"; _started = true;
+            Background(ct => RunLoop(r, ct), "ekip");
+        }
+    }
+
+    async Task<AgentResult> Call(string agent, string prompt, CancellationToken ct, Func<bool>? kotaDoldu = null)
+    {
+        if (agent != "claude" && kotaDoldu == null) await ChatGptBak(ct);
         var gate = agent == "gpt" ? p.GptGate : p.Gate; // aynı klasörde aynı anda tek yazan
         await gate.WaitAsync(ct);
         try
         {
             SetActive(agent, "Düşünüyor");
             var r = await agents.Ask(p, agent, prompt, a => SetActive(agent, a),
-                s => { lock (p) p.Sessions[agent] = s; }, ct);
-            if (r.Session != null) { lock (p) p.Sessions[agent] = r.Session; }
+                s => { lock (p) p.Sessions[Agents.Yapan(p, agent)] = s; }, ct, kotaDoldu);
             return r;
         }
         finally { SetActive(agent, null); gate.Release(); }
@@ -465,7 +575,7 @@ public partial class Engine(Store store, Agents agents, EkipConfig cfg)
         store.Changed();
     }
     void Say(string ch, string from, string to, string text) =>
-        store.Add(new Message { Channel = ch, From = from, To = to, Text = text });
+        store.Add(new Message { Channel = ch, From = from, To = to, Text = text + (from is "gpt" or "codex" && p.ChatGpt != "" ? $"\n\n({Label(from)} yerine Claude yazdı.)" : "") });
     void System(string text) =>
         store.Add(new Message { Channel = "ekip", From = "system", Kind = "system", Text = text });
     void Error(string ch, string from, string text) =>
