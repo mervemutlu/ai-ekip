@@ -25,7 +25,7 @@ while (true)
             {
                 if (m.Approve && await store.PlanTask(m.Decide) is { } task) engine.StartRun(task);
             }
-            else if (m.Text != "") engine.UserMessage(m.Channel, m.Text);
+            else if (m.Text != "") engine.UserMessage(m.Channel, m.Text, m.Id);
         }
         if (first) { first = false; engine.ResumeIfInterrupted(); store.Changed(); }
     }

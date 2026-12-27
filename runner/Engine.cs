@@ -23,16 +23,28 @@ public partial class Engine(Store store, Agents agents, EkipConfig cfg)
     - reply: normal yanıt. Soru, fikir ve sohbet için hep bunu kullan.
     - propose: iş Claude/Codex'e yaptırılmaya uygunsa ama kullanıcı bunu açıkça istemediyse. message içinde "ekibe yaptırayım mı?" diye sor, task alanına yapılacak işi yaz.
     - delegate: YALNIZCA kullanıcı bu son mesajında işi ekibe/Claude'a/Codex'e yaptırmanı açıkça söylediyse ya da önerini onayladıysa. task alanına işi, order_quote alanına bunu söylediği kelimeleri mesajından birebir yaz.
-    Emin değilsen propose kullan.
-    Kullanıcının mesajı:
+    Emin değilsen propose kullan. Emir yalnızca SON mesajda aranır; önceki yazışmalardaki emirler zaten işlendi.
+    Kullanıcı işin durumunu sorarsa: aşağıdaki kayıtlardan verdiği işi kendi sözleriyle hatırla; biten, süren ve kalanı maddeler hâlinde, teknik terimsiz yaz. Kullanıcının istediği her aşama için ne olduğunu söyle; ekip raporlarındaki somut sonuçları (kâr/zarar yüzdesi, test sonucu) olumsuz olsa da mutlaka yaz. İşi ona yeniden anlattırma. Kayıtlarda olmayanı uydurma.
+    """;
+
+    const string StatusFormat = """
+
+
+    KULLANICI DURUM SORUYORSA message alanını tam şu düzende yaz (sormuyorsa bu düzeni kullanma):
+    İstediğin iş: (kendi sözlerinden 1-2 cümle)
+    Bitenler: (istediği her aşama için bir madde; yukarıdaki raporlardan sonuç rakamlarıyla. Backtest yapıldıysa kâr/zarar yüzdesi ve kazanma oranı ŞART)
+    Şu an: (EKİPTEKİ İŞ bölümündeki "Durum" satırına göre; "duraklatıldı" ise çalışıyor deme, nedenini yaz)
+    Kalanlar: (sırayla)
+    Senden beklenen: (tek cümle; yoksa "Bir şey yapman gerekmiyor")
     """;
 
     const string GptTeam = """
     [KANAL: ekip çalışması] Kullanıcı başında değil; işi ekipçe bitirin.
     action seçenekleri:
     - assign: to alanına claude ya da codex, task alanına kabul ölçütleriyle birlikte net görev yaz. Tek seferde tek görev.
-    - done: iş bitti, Codex inceledi ve testler geçti. message alanına kullanıcı için kısa sonuç özeti yaz; doğrulanmamış şeyi doğrulanmış gibi yazma.
+    - done: kullanıcının sözlerindeki BÜTÜN aşamalar bitti (koşulu gerçekleşen "olumsuz olursa 2. adım" gibi aşamalar dahil), Codex inceledi ve testler geçti. Yarım kalan ya da başlanmamış aşama varken done YASAK; onu assign ile ver. message alanına kullanıcı için kısa sonuç özeti yaz; doğrulanmamış şeyi doğrulanmış gibi yazma.
     - ask_user: yalnızca kullanıcısız ilerlemek imkânsızsa (gizli anahtar, ödeme, geri alınamaz karar). Diğer kararları kendin ver.
+    Kullanıcıya "hangi iş" diye ASLA sorma: iş aşağıda yazılı. Bir makineden diğerine geçince ya da "devam" denince: önce ekibin son yazışmalarından hangi aşamaların bittiğini belirle, bitmiş aşamayı TEKRARLATMA, yarım kalan ya da sıradaki ilk adımı assign ile ver.
     Çalışma klasörünün sana salt okunur olması normaldir ve engel değildir: dosya değiştirmeyi Claude, komut ve test çalıştırmayı Codex yapabilir. Bunlar için kullanıcıya sorma, assign kullan.
     Kodlama Claude'un, inceleme/test/güvenlik Codex'in işi. Commit ve push'u sistem yapıyor, görev olarak verme.
     """;
@@ -62,9 +74,9 @@ public partial class Engine(Store store, Agents agents, EkipConfig cfg)
 
     // ---------- kullanıcıdan gelenler ----------
 
-    public void UserMessage(string channel, string text)
+    public void UserMessage(string channel, string text, long id = long.MaxValue)
     {
-        if (channel != "ekip") { Background(ct => Direct(channel, text, ct), channel); return; }
+        if (channel != "ekip") { Background(ct => Direct(channel, text, id, ct), channel); return; }
         lock (p)
         {
             if (p.Run is { State: "running" }) { p.Run.Notes.Add(text); store.Changed(); return; }
@@ -72,6 +84,7 @@ public partial class Engine(Store store, Agents agents, EkipConfig cfg)
             {
                 r.Notes.Add(text); r.State = "running"; r.Steps = 0;
                 store.Changed();
+                _started = true;
                 Background(ct => RunLoop(r, ct), "ekip");
                 return;
             }
@@ -94,7 +107,9 @@ public partial class Engine(Store store, Agents agents, EkipConfig cfg)
     /// Önceki makine iş sürerken kapandıysa kaldığı yerden sürdürür.
     public void ResumeIfInterrupted()
     {
-        if (p.Run is { State: "running" } r && Volatile.Read(ref p.Busy) == 0) Background(ct => RunLoop(r, ct), "ekip");
+        // Az önce gelen mesaj işi zaten başlatmışsa ikinci kez başlatma.
+        if (_started) return;
+        if (p.Run is { State: "running" } r) { _started = true; Background(ct => RunLoop(r, ct), "ekip"); }
     }
 
     /// Makinenin süresi dolarken çağrılır. Sürdürülecek ekip işi varsa true.
@@ -125,13 +140,15 @@ public partial class Engine(Store store, Agents agents, EkipConfig cfg)
 
     // ---------- özel sohbet ----------
 
-    async Task Direct(string agent, string text, CancellationToken ct)
+    async Task Direct(string agent, string text, long id, CancellationToken ct)
     {
+        var past = "\nBu sekmedeki önceki yazışmalar (bilgi için):\n" + await store.Recent(agent, 14, id);
+        if (agent == "gpt") past += await TeamStatus();
         var prompt = agent switch
         {
-            "gpt" => GptRole + Safety + GptDirect + text,
-            "codex" => CodexRole + Safety + WorkerDirect + text,
-            _ => Safety + WorkerDirect + text
+            "gpt" => GptRole + Safety + GptDirect + past + StatusFormat + "\n\nKullanıcının mesajı:\n" + text,
+            "codex" => CodexRole + Safety + past + "\n\n" + WorkerDirect + text,
+            _ => Safety + past + "\n\n" + WorkerDirect + text
         };
         var r = await Call(agent, prompt, ct);
         if (!r.Ok)
@@ -154,17 +171,37 @@ public partial class Engine(Store store, Agents agents, EkipConfig cfg)
         if (ordered && d.Task != "" && !busy)
         {
             Say("gpt", "gpt", "user", d.Message);
-            StartRun(d.Task);
+            StartRun(d.Task, text);
         }
         else if (d.Action is "propose" or "delegate" && d.Task != "")
             store.Add(new Message { Channel = "gpt", From = "gpt", To = "user", Kind = "plan", Text = d.Message, Task = d.Task });
         else Say("gpt", "gpt", "user", d.Message);
     }
 
+    string JobList()
+    {
+        lock (p) return p.Jobs.Count == 0 ? "" : "\n\nKULLANICININ VERDİĞİ İŞLER (kendi sözleriyle, eskiden yeniye). Kısa onaylar ve \"devam\" gibi mesajlar asıl işi değiştirmez; bitmemiş asıl iş geçerlidir:\n"
+            + string.Join("\n---\n", p.Jobs);
+    }
+
+    async Task<string> TeamStatus()
+    {
+        if (p.Run is not { } run) return JobList() + "\n\nEkipte bugüne kadar verilmiş iş yok.";
+        var state = run.State switch { "running" => "sürüyor", "waiting" => "duraklatıldı, kullanıcıyı bekliyor", "done" => "tamamlandı", _ => "durduruldu" };
+        var now = p.ActiveAgent is "claude" or "codex" ? $" Şu an çalışan: {Label(p.ActiveAgent)} ({p.Activity})." : "";
+        return JobList() + $"\n\nEKİPTEKİ İŞ\nDurum: {state}.{now}\nİşin tanımı:\n{run.Goal}\n\nEkibin son yazışmaları:\n{await store.Recent("ekip", 26)}";
+    }
+
     // ---------- ekip çalışması ----------
 
-    public void StartRun(string goal)
+    public void StartRun(string goal, string? words = null)
     {
+        lock (p)
+        {
+            p.Jobs.Add(words ?? goal);
+            // Yer açılırken asıl iş değil, en kısa eski mesaj ("Birleştirdim" gibi) düşer.
+            if (p.Jobs.Count > 5) p.Jobs.Remove(p.Jobs.Take(5).MinBy(j => j.Length)!);
+        }
         TeamRun run;
         lock (p)
         {
@@ -173,11 +210,16 @@ public partial class Engine(Store store, Agents agents, EkipConfig cfg)
         }
         store.Changed();
         System("Ekip işe başladı: " + goal);
+        _started = true;
         Background(ct => RunLoop(run, ct), "ekip");
     }
 
+    bool _started; // bu makinede ekip işi başlatıldı mı (yalnızca ana döngüden değişir)
     async Task RunLoop(TeamRun run, CancellationToken ct)
     {
+        // Makine değişmiş olabilir: ilk adımda önceki yazışmalar da verilir.
+        var past = "\n\nKullanıcının GPT ile son yazışmaları (bilgi için):\n" + await store.Recent("gpt", 10)
+            + "\n\nEkibin son yazışmaları (bilgi için):\n" + await store.Recent("ekip", 26);
         while (true)
         {
             ct.ThrowIfCancellationRequested();
@@ -186,10 +228,11 @@ public partial class Engine(Store store, Agents agents, EkipConfig cfg)
 
             List<string> notes;
             lock (p) notes = [.. run.Notes];
-            var prompt = GptRole + Safety + GptTeam + "\n" + run.NextPrompt;
+            var prompt = GptRole + Safety + GptTeam + JobList() + "\n\nBu çalışma başlarken yazdığın özet (işin kendisi kullanıcının sözleridir; ikisi çelişirse kullanıcının sözleri geçerlidir. 'Bu aşamada yapma' gibi sınırlar o aşama bitince kalkar):\n" + run.Goal + past + "\n\nŞimdi:\n" + run.NextPrompt;
             if (notes.Count > 0) prompt += "\n\nKullanıcının yeni notu:\n" + string.Join("\n", notes);
 
             var g = await Call("gpt", prompt, ct);
+            past = "";
             if (!g.Ok) { Error("ekip", "gpt", g.Text); Pause(run, "GPT yanıt veremediği için iş duraklatıldı. Sorun geçince \"devam\" yazın."); return; }
             lock (p) run.Notes.RemoveRange(0, notes.Count);
 
@@ -322,7 +365,8 @@ public partial class Engine(Store store, Agents agents, EkipConfig cfg)
 
     async Task<AgentResult> Call(string agent, string prompt, CancellationToken ct)
     {
-        await p.Gate.WaitAsync(ct); // aynı klasörde aynı anda tek yapay zekâ
+        var gate = agent == "gpt" ? p.GptGate : p.Gate; // aynı klasörde aynı anda tek yazan
+        await gate.WaitAsync(ct);
         try
         {
             SetActive(agent, "Düşünüyor");
@@ -331,14 +375,23 @@ public partial class Engine(Store store, Agents agents, EkipConfig cfg)
             if (r.Session != null) { lock (p) p.Sessions[agent] = r.Session; }
             return r;
         }
-        finally { SetActive("", ""); p.Gate.Release(); }
+        finally { SetActive(agent, null); gate.Release(); }
     }
 
     DateTime _lastActivity;
-    void SetActive(string agent, string activity)
+    readonly Dictionary<string, string> _active = [];
+    void SetActive(string agent, string? activity)
     {
-        var changed = p.ActiveAgent != agent;
-        lock (p) { p.ActiveAgent = agent; p.Activity = activity.Length > 140 ? activity[..140] : activity; }
+        bool changed;
+        lock (p)
+        {
+            if (activity == null) _active.Remove(agent); else _active[agent] = activity.Length > 140 ? activity[..140] : activity;
+            // Ekranda önce işi yapan görünür, GPT ancak tek başınaysa.
+            var show = _active.Keys.FirstOrDefault(k => k != "gpt") ?? _active.Keys.FirstOrDefault() ?? "";
+            changed = p.ActiveAgent != show;
+            p.ActiveAgent = show;
+            p.Activity = _active.GetValueOrDefault(show, "");
+        }
         if (!changed && (DateTime.UtcNow - _lastActivity).TotalSeconds < 8) return; // GitHub yazma sınırı
         _lastActivity = DateTime.UtcNow;
         store.Changed();

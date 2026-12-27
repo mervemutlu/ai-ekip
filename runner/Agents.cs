@@ -165,6 +165,7 @@ public partial class Agents(EkipConfig cfg)
             var schema = Path.Combine(cfg.Temp, "gpt-sema.json");
             await File.WriteAllTextAsync(schema, Schema, ct);
             args.AddRange(["--output-schema", schema]);
+            if (cfg.GptDikkat != "") args.AddRange(["--effort", cfg.GptDikkat]);
         }
         if (session != null) args.AddRange(["resume", session]);
         args.Add("-");

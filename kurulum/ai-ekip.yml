@@ -48,13 +48,18 @@ jobs:
         with: { dotnet-version: 9.0.x }
       - name: Önceki sohbetleri geri yükle
         if: steps.bak.outputs.is
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.claude/projects
-            ~/.codex/sessions
-          key: ai-ekip-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: ai-ekip-
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        # Yorumla başlayan çalışmalar önbelleğe yazamaz; hafıza bu yüzden artifact olarak saklanır.
+        run: |
+          id=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=ai-ekip-hafiza&per_page=30" \
+            --jq '[.artifacts[] | select(.expired | not)] | sort_by(.created_at) | last | .id // empty')
+          if [ -z "$id" ]; then echo "Kayıtlı sohbet yok."; exit 0; fi
+          cd "$RUNNER_TEMP"
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > hafiza.zip
+          unzip -qo hafiza.zip && tar -C ~ -xzf hafiza.tar.gz && rm hafiza.zip hafiza.tar.gz
+          echo "Sohbetler geri yüklendi."
 
       - name: Claude ve Codex'i kur
         if: steps.bak.outputs.is
@@ -88,3 +93,26 @@ jobs:
           if [ -s ~/.codex/auth.json ] && ! sha256sum --status -c "$RUNNER_TEMP/giris.sha"; then
             gh secret set CODEX_AUTH_JSON --repo "$GITHUB_REPOSITORY" < ~/.codex/auth.json
           fi
+
+      - name: Sohbetleri paketle
+        if: always() && steps.bak.outputs.is
+        run: |
+          mkdir -p ~/.claude/projects ~/.codex/sessions
+          tar -C ~ -czf "$RUNNER_TEMP/hafiza.tar.gz" .claude/projects .codex/sessions
+      - name: Sohbetleri sakla
+        id: sakla
+        if: always() && steps.bak.outputs.is
+        uses: actions/upload-artifact@v4
+        with:
+          name: ai-ekip-hafiza
+          path: ${{ runner.temp }}/hafiza.tar.gz
+          retention-days: 60
+          compression-level: 0
+      - name: Eski sohbet kopyalarını sil
+        if: always() && steps.sakla.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=ai-ekip-hafiza&per_page=100" \
+            --jq '.artifacts | sort_by(.created_at) | reverse | .[3:][].id' |
+            while read -r id; do gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/artifacts/$id"; done

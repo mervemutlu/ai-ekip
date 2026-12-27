@@ -18,6 +18,7 @@ public class EkipConfig
     public string ClaudeKomutu = Env("EKIP_CLAUDE", "claude");
     public string CodexKomutu = Env("EKIP_CODEX", "codex");
     public string GptModeli = Env("EKIP_GPT_MODELI", "gpt-6-luna");
+    public string GptDikkat = Env("EKIP_GPT_DIKKAT", "high"); // düşünme düzeyi: low, medium, high
     public string ClaudeModeli = Env("EKIP_CLAUDE_MODELI", "");
     public string CodexModeli = Env("EKIP_CODEX_MODELI", "");
     public int AzamiAdim = int.Parse(Env("EKIP_AZAMI_ADIM", "30"));
@@ -48,13 +49,15 @@ public class Project
 {
     public Dictionary<string, string> Sessions { get; set; } = [];
     public TeamRun? Run { get; set; }
+    public List<string> Jobs { get; set; } = []; // kullanıcının ekibe verdiği işler, kendi sözleriyle (son 5)
     public string Branch { get; set; } = "";
     public string ActiveAgent { get; set; } = "";
     public string Activity { get; set; } = "";
     public DateTimeOffset Alive { get; set; }
 
     internal string Path = "";
-    internal readonly SemaphoreSlim Gate = new(1, 1);
+    internal readonly SemaphoreSlim Gate = new(1, 1);    // dosya değiştirebilenler: Claude, Codex, git
+    internal readonly SemaphoreSlim GptGate = new(1, 1); // GPT salt okur; Claude çalışırken de yanıt verebilir
     internal CancellationTokenSource Cts = new();
     internal int Busy;
 }
@@ -125,8 +128,26 @@ public partial class Store
             foreach (var w in new[] { "claude", "codex" })
                 if (texts.GetValueOrDefault(w) is { Length: > 0 } rep) run.Reports[w] = rep;
         }
+        if (Project.Jobs.Count == 0 && Project.Run != null) await SeedJobs();
         Project.Path = _cfg.Workspace;
         Project.ActiveAgent = Project.Activity = "";
+    }
+
+    /// Eski sürümde iş kullanıcının sözleriyle saklanmıyordu; GPT sekmesindeki en uzun kullanıcı mesajı iş tanımıdır.
+    async Task SeedJobs()
+    {
+        var job = "";
+        for (var page = 1; page <= 10; page++)
+        {
+            var items = await _http.GetFromJsonAsync<JsonElement[]>($"issues/{_issues["gpt"]}/comments?per_page=100&page={page}") ?? [];
+            foreach (var c in items)
+            {
+                var text = Mark().Replace(c.GetProperty("body").GetString() ?? "", "").Trim();
+                if (c.GetProperty("user").GetProperty("login").GetString() == _owner && text.Length > Math.Max(300, job.Length)) job = text;
+            }
+            if (items.Length < 100) break;
+        }
+        if (job != "") Project.Jobs.Add(job);
     }
 
     static string Title(string ch) => "AI Ekip · " + ch switch { "ekip" => "Ekip", "gpt" => "GPT", "claude" => "Claude", _ => "Codex" };
@@ -165,6 +186,34 @@ public partial class Store
         }
         found.Reverse();
         return found;
+    }
+
+    /// Bir sekmenin son yazışmaları, eskiden yeniye. Yapay zekânın kendi hafızası kaybolsa da konuşma buradan bilinir.
+    public async Task<string> Recent(string channel, int count, long before = long.MaxValue)
+    {
+        List<string> lines = [];
+        try
+        {
+            for (var page = 1; page <= 10 && lines.Count < count; page++)
+            {
+                var items = await _http.GetFromJsonAsync<JsonElement[]>($"issues/comments?sort=created&direction=desc&per_page=100&page={page}") ?? [];
+                foreach (var c in items)
+                {
+                    if (lines.Count >= count) break;
+                    if (c.GetProperty("id").GetInt64() >= before) continue;
+                    if (int.Parse(c.GetProperty("issue_url").GetString()!.Split('/')[^1]) != _issues[channel]) continue;
+                    var user = c.GetProperty("user").GetProperty("login").GetString() == _owner;
+                    var text = Mark().Replace(c.GetProperty("body").GetString() ?? "", "").Replace("\u200b", "").Trim();
+                    var max = user ? 4000 : 1500;
+                    if (text.Length > max) text = text[..max] + " …";
+                    lines.Add((user ? "Kullanıcı: " : "") + text);
+                }
+                if (items.Length < 100) break;
+            }
+        }
+        catch (Exception e) when (e is HttpRequestException or TaskCanceledException) { Console.WriteLine("Geçmiş okunamadı: " + e.Message); }
+        lines.Reverse();
+        return string.Join("\n---\n", lines);
     }
 
     public async Task Seen(long id) =>
