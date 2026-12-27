@@ -45,5 +45,5 @@ while (true)
     }
     await Task.Delay(3000);
 }
-p.Alive = default;
+await engine.SaveLeftovers();
 await store.Flush();

@@ -21,7 +21,7 @@ public class EkipConfig
     public string ClaudeModeli = Env("EKIP_CLAUDE_MODELI", "");
     public string CodexModeli = Env("EKIP_CODEX_MODELI", "");
     public int AzamiAdim = int.Parse(Env("EKIP_AZAMI_ADIM", "30"));
-    public int AdimZamanAsimiDakika = 45;
+    public double SessizlikDakika = double.Parse(Env("EKIP_SESSIZLIK_DAKIKA", "60"));
     public double BostaDakika = double.Parse(Env("EKIP_BOSTA_DAKIKA", "4"));
     public double AzamiDakika = double.Parse(Env("EKIP_AZAMI_DAKIKA", "315"));
 }

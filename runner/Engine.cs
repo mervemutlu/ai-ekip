@@ -108,6 +108,9 @@ public partial class Engine(Store store, Agents agents, EkipConfig cfg)
         return running;
     }
 
+    /// Makine silinmeden önce gönderilmemiş iş kalmasın.
+    public Task SaveLeftovers() => CommitAndPush("sistem", p.Run?.Goal ?? "yarım iş", "ekip", default);
+
     /// Bitmemiş çalışma dalı varsa ona geçer.
     public async Task PrepareWorkspace()
     {
@@ -131,7 +134,12 @@ public partial class Engine(Store store, Agents agents, EkipConfig cfg)
             _ => Safety + WorkerDirect + text
         };
         var r = await Call(agent, prompt, ct);
-        if (!r.Ok) { Error(agent, agent, r.Text); return; }
+        if (!r.Ok)
+        {
+            Error(agent, agent, r.Text);
+            if (agent != "gpt") await CommitAndPush(agent, text, agent, ct);
+            return;
+        }
         if (agent != "gpt")
         {
             Say(agent, agent, "user", r.Text);
@@ -223,12 +231,22 @@ public partial class Engine(Store store, Agents agents, EkipConfig cfg)
         var prompt = role + WorkerTeam + "\nGörev:\n" + task;
         if (run.Reports.TryGetValue(other, out var report))
             prompt += $"\n\n{Label(other)} ekip arkadaşının son raporu (tam metin, bilgi için; yapacağın iş yukarıdaki görevdir):\n{report}";
+        // Makine bu adımın ortasında değişirse GPT neyin yarım kaldığını bilsin.
+        run.NextPrompt = $"Sistem: {Label(worker)} şu görevi yaparken makine değişti. Yarım iş dala kaydedildi. Görevi kaldığı yerden sürdürmesi için yeniden ver:\n{task}";
+        var stalls = 0;
         for (var help = 0; ; help++)
         {
             var r = await Call(worker, prompt, ct);
+            while (r.Stalled && stalls++ < 2)
+            {
+                await CommitAndPush(worker, run.Goal, "ekip", ct);
+                System($"{Label(worker)} {r.Text} Yarım iş kaydedildi, kaldığı yerden sürüyor.");
+                r = await Call(worker, role + WorkerTeam + "\nÖnceki denemen yanıt vermeyince kesildi; dosyalardaki işin duruyor. Uzun süren komutları parçalara böl. Kaldığın yerden sürdür.\nGörev:\n" + task, ct);
+            }
             if (!r.Ok)
             {
                 Error("ekip", worker, r.Text);
+                if (await CommitAndPush(worker, run.Goal, "ekip", ct) && worker == "claude") run.Unreviewed = true;
                 run.NextPrompt = $"{Label(worker)} şu görevi hata yüzünden tamamlayamadı:\n{task}\nHata: {r.Text}";
                 Pause(run, $"{Label(worker)} çalışamadığı için iş duraklatıldı. Sorun geçince \"devam\" yazın.");
                 return false;
@@ -308,7 +326,8 @@ public partial class Engine(Store store, Agents agents, EkipConfig cfg)
         try
         {
             SetActive(agent, "Düşünüyor");
-            var r = await agents.Ask(p, agent, prompt, a => SetActive(agent, a), ct);
+            var r = await agents.Ask(p, agent, prompt, a => SetActive(agent, a),
+                s => { lock (p) p.Sessions[agent] = s; }, ct);
             if (r.Session != null) { lock (p) p.Sessions[agent] = r.Session; }
             return r;
         }

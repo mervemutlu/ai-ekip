@@ -3,7 +3,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 
-public record AgentResult(bool Ok, string Text, string? Session);
+public record AgentResult(bool Ok, string Text, string? Session, bool Stalled = false);
 
 public static class Proc
 {
@@ -92,10 +92,12 @@ public partial class Agents(EkipConfig cfg)
     Gizli anahtarları depoya yazma.
     """;
 
-    public async Task<AgentResult> Ask(Project p, string agent, string prompt, Action<string> activity, CancellationToken ct)
+    public async Task<AgentResult> Ask(Project p, string agent, string prompt, Action<string> activity, Action<string> onSession, CancellationToken ct)
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        timeout.CancelAfter(TimeSpan.FromMinutes(cfg.AdimZamanAsimiDakika));
+        // Toplam süre sınırı yok: çıktı geldikçe sayaç sıfırlanır, yalnızca donan süreç kesilir.
+        void Alive() { try { timeout.CancelAfter(TimeSpan.FromMinutes(cfg.SessizlikDakika)); } catch (ObjectDisposedException) { } }
+        Alive();
         try
         {
             string? session;
@@ -106,12 +108,12 @@ public partial class Agents(EkipConfig cfg)
             return r;
 
             Task<AgentResult> Once(string? s) => agent == "claude"
-                ? Claude(p.Path, s, prompt, activity, timeout.Token)
-                : Codex(p.Path, agent == "gpt", s, prompt, activity, timeout.Token);
+                ? Claude(p.Path, s, prompt, activity, onSession, Alive, timeout.Token)
+                : Codex(p.Path, agent == "gpt", s, prompt, activity, onSession, Alive, timeout.Token);
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
-            return new(false, $"Süre sınırı ({cfg.AdimZamanAsimiDakika} dk) aşıldı.", null);
+            return new(false, $"{cfg.SessizlikDakika:0.#} dakika boyunca hiç yanıt gelmediği için kesildi.", null, true);
         }
         catch (Exception e) when (e is FileNotFoundException or System.ComponentModel.Win32Exception or IOException)
         {
@@ -119,7 +121,7 @@ public partial class Agents(EkipConfig cfg)
         }
     }
 
-    async Task<AgentResult> Claude(string dir, string? session, string prompt, Action<string> activity, CancellationToken ct)
+    async Task<AgentResult> Claude(string dir, string? session, string prompt, Action<string> activity, Action<string> onSession, Action alive, CancellationToken ct)
     {
         List<string> args = ["-p", "--output-format", "stream-json", "--verbose",
             "--permission-mode", "auto", "--permission-prompts", "none",
@@ -131,8 +133,9 @@ public partial class Agents(EkipConfig cfg)
         string? sid = null, result = null; var isError = false;
         var (code, err) = await Proc.Run(cfg.ClaudeKomutu, args, dir, prompt, line =>
         {
+            alive();
             if (Parse(line) is not { } e) return;
-            sid = Str(e, "session_id") ?? sid;
+            if (Str(e, "session_id") is { } id && id != sid) onSession(sid = id);
             switch (Str(e, "type"))
             {
                 case "assistant" when e.TryGetProperty("message", out var m) && m.TryGetProperty("content", out var parts)
@@ -150,7 +153,7 @@ public partial class Agents(EkipConfig cfg)
         return new(ok, ok ? result! : FirstNonEmpty(result, err, $"Claude yanıt vermeden kapandı (kod {code})."), sid);
     }
 
-    async Task<AgentResult> Codex(string dir, bool manager, string? session, string prompt, Action<string> activity, CancellationToken ct)
+    async Task<AgentResult> Codex(string dir, bool manager, string? session, string prompt, Action<string> activity, Action<string> onSession, Action alive, CancellationToken ct)
     {
         List<string> args = ["exec", "--json", "--skip-git-repo-check", "-C", dir,
             "--sandbox", manager ? "read-only" : "workspace-write", "-c", "approval_policy=never"];
@@ -169,10 +172,11 @@ public partial class Agents(EkipConfig cfg)
         string? sid = null, last = null, error = null; var completed = false;
         var (code, err) = await Proc.Run(cfg.CodexKomutu, args, dir, prompt, line =>
         {
+            alive();
             if (Parse(line) is not { } e) return;
             switch (Str(e, "type"))
             {
-                case "thread.started": sid = Str(e, "thread_id"); break;
+                case "thread.started": sid = Str(e, "thread_id"); if (sid != null) onSession(sid); break;
                 case "turn.completed": completed = true; break;
                 case "turn.failed":
                     error = e.TryGetProperty("error", out var er) ? Str(er, "message") ?? er.ToString() : line; break;
