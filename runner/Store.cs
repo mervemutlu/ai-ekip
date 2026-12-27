@@ -1,3 +1,4 @@
+using System.IO.Compression;
 using System.Net;
 using System.Net.Http.Json;
 using System.Text;
@@ -35,8 +36,10 @@ public class TeamRun
     public string Goal { get; set; } = "";
     public string State { get; set; } = "running"; // running | waiting | stopped | done
     public int Steps { get; set; }
-    public string NextPrompt { get; set; } = "";
+    // Uzun olabilen metinler durumdan ayrı, sıkıştırılmış saklanır (bkz. Store.SaveLong).
+    internal string NextPrompt { get; set; } = "";
     public bool Unreviewed { get; set; }  // Claude'un Codex'in henüz bakmadığı işi var
+    internal Dictionary<string, string> Reports { get; set; } = []; // ekip arkadaşına henüz iletilmemiş son raporlar
     public List<string> Notes { get; set; } = [];
 }
 
@@ -62,7 +65,8 @@ public record Incoming(long Id, string Channel, string Text, bool Stop, long Dec
 public partial class Store
 {
     public static readonly string[] Channels = ["ekip", "gpt", "claude", "codex"];
-    static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
+    static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web)
+    { Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping }; // Türkçe harfler konu gövdesi sınırını doldurmasın
 
     readonly EkipConfig _cfg;
     readonly HttpClient _http = new() { Timeout = TimeSpan.FromSeconds(30) };
@@ -74,6 +78,7 @@ public partial class Store
     readonly DateTimeOffset _since = DateTimeOffset.UtcNow.AddDays(-2);
     string? _etag;
     int _stateQueued;
+    readonly Dictionary<string, string> _long = [];
 
     public Project Project { get; private set; } = new();
 
@@ -101,6 +106,7 @@ public partial class Store
 
     public async Task Load()
     {
+        Dictionary<string, string> texts = [];
         foreach (var i in await _http.GetFromJsonAsync<JsonElement[]>("issues?labels=ai-ekip&state=all&per_page=100") ?? [])
         {
             var ch = Array.Find(Channels, c => i.GetProperty("title").GetString() == Title(c));
@@ -108,8 +114,17 @@ public partial class Store
             _issues[ch] = i.GetProperty("number").GetInt32();
             if (ch == "ekip" && StateMark().Match(i.GetProperty("body").GetString() ?? "") is { Success: true } m)
                 Project = JsonSerializer.Deserialize<Project>(m.Groups[1].Value, Json)!;
+            if (LongMark().Match(i.GetProperty("body").GetString() ?? "") is { Success: true } l)
+                texts[ch] = _long[ch] = Unzip(l.Groups[1].Value);
         }
         if (_issues.Count < Channels.Length) throw new Exception("AI Ekip konuları eksik. kurulum/kur.ps1 dosyasını yeniden çalıştırın.");
+        if (Project.Run is { State: "running" or "waiting" } run)
+        {
+            run.NextPrompt = texts.GetValueOrDefault("gpt") is { Length: > 0 } next ? next
+                : "Sistem: Makine değişti. İşin durumunu klasörden ve önceki konuşmadan değerlendir, sıradaki adımı seç.\nİş:\n" + run.Goal;
+            foreach (var w in new[] { "claude", "codex" })
+                if (texts.GetValueOrDefault(w) is { Length: > 0 } rep) run.Reports[w] = rep;
+        }
         Project.Path = _cfg.Workspace;
         Project.ActiveAgent = Project.Activity = "";
     }
@@ -169,7 +184,16 @@ public partial class Store
 
     public void Add(Message m)
     {
-        var text = m.Text.Length > 50_000 ? m.Text[..50_000] + "\n…(kısaltıldı)" : m.Text;
+        // GitHub yorum başına 65 bin karakter alır; uzun mesaj kesilmez, parçalara bölünür.
+        if (m.Text.Length > 50_000)
+        {
+            var cut = m.Text.LastIndexOf('\n', 49_999, 10_000);
+            if (cut < 0) cut = char.IsHighSurrogate(m.Text[49_999]) ? 49_999 : 50_000;
+            Add(new Message { Channel = m.Channel, From = m.From, To = m.To, Kind = m.Kind == "plan" ? "chat" : m.Kind, Text = m.Text[..cut] });
+            Add(new Message { Channel = m.Channel, From = m.From, To = m.To, Kind = m.Kind, Task = m.Task, Text = m.Text[cut..] });
+            return;
+        }
+        var text = m.Text;
         // "@claude" gibi adlar GitHub'da gerçek kullanıcılara bildirim göndermesin.
         text = text.Replace("@", "@\u200b");
         var meta = JsonSerializer.Serialize(new { m.From, m.To, m.Kind, task = m.Task }, Json).Replace("--", "\\u002d\\u002d");
@@ -190,7 +214,42 @@ public partial class Store
             lock (Project) { Project.Alive = DateTimeOffset.UtcNow; json = JsonSerializer.Serialize(Project, Json).Replace("--", "\\u002d\\u002d"); }
             var body = $"AI Ekip bu konuyu yazışma ve durum için kullanıyor; gövdesini değiştirmeyin.\n\n<!-- ai-ekip-durum {json} -->";
             (await _http.PatchAsJsonAsync($"issues/{_issues["ekip"]}", new { body })).EnsureSuccessStatusCode();
+            await SaveLong();
         });
+    }
+
+    /// Raporları ve sıradaki istemi, değiştiklerinde GPT/Claude/Codex konularının gövdesine sıkıştırarak yazar.
+    async Task SaveLong()
+    {
+        Dictionary<string, string> now;
+        lock (Project) now = new()
+        {
+            ["gpt"] = Project.Run?.NextPrompt ?? "",
+            ["claude"] = Project.Run?.Reports.GetValueOrDefault("claude") ?? "",
+            ["codex"] = Project.Run?.Reports.GetValueOrDefault("codex") ?? ""
+        };
+        foreach (var (ch, text) in now)
+        {
+            if (_long.GetValueOrDefault(ch, "") == text) continue;
+            var zip = Zip(text);
+            // Sığmazsa yalnızca makine değişiminde kaybolur; bu makinede iletim yine tam metindir.
+            if (zip.Length > 64_000) { Console.WriteLine($"{ch} metni saklanamayacak kadar uzun."); zip = Zip(""); }
+            var body = $"AI Ekip yazışmaları\n\n<!-- ai-ekip-metin {zip} -->";
+            (await _http.PatchAsJsonAsync($"issues/{_issues[ch]}", new { body })).EnsureSuccessStatusCode();
+            _long[ch] = text;
+        }
+    }
+
+    static string Zip(string s)
+    {
+        using var ms = new MemoryStream();
+        using (var b = new BrotliStream(ms, CompressionLevel.Optimal)) b.Write(Encoding.UTF8.GetBytes(s));
+        return Convert.ToBase64String(ms.ToArray());
+    }
+    static string Unzip(string s)
+    {
+        using var r = new StreamReader(new BrotliStream(new MemoryStream(Convert.FromBase64String(s)), CompressionMode.Decompress), Encoding.UTF8);
+        return r.ReadToEnd();
     }
 
     public async Task Continue() =>
@@ -199,5 +258,6 @@ public partial class Store
     public async Task Flush() { _outbox.Writer.Complete(); await _pump; }
 
     [GeneratedRegex(@"<!-- ai-ekip (\{.*?\}) -->", RegexOptions.Singleline)] private static partial Regex Mark();
+    [GeneratedRegex(@"<!-- ai-ekip-metin ([A-Za-z0-9+/=]*) -->")] private static partial Regex LongMark();
     [GeneratedRegex(@"<!-- ai-ekip-durum (\{.*\}) -->", RegexOptions.Singleline)] private static partial Regex StateMark();
 }

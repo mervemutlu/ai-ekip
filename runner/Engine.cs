@@ -219,7 +219,10 @@ public partial class Engine(Store store, Agents agents, EkipConfig cfg)
     async Task<bool> Work(TeamRun run, string worker, string task, CancellationToken ct)
     {
         var role = (worker == "codex" ? CodexRole : "") + Safety;
+        var other = worker == "claude" ? "codex" : "claude";
         var prompt = role + WorkerTeam + "\nGörev:\n" + task;
+        if (run.Reports.TryGetValue(other, out var report))
+            prompt += $"\n\n{Label(other)} ekip arkadaşının son raporu (tam metin, bilgi için; yapacağın iş yukarıdaki görevdir):\n{report}";
         for (var help = 0; ; help++)
         {
             var r = await Call(worker, prompt, ct);
@@ -239,6 +242,7 @@ public partial class Engine(Store store, Agents agents, EkipConfig cfg)
             {
                 if (worker == "codex") run.Unreviewed = false;
                 Say("ekip", worker, "gpt", r.Text);
+                lock (p) { run.Reports.Remove(other); run.Reports[worker] = r.Text; }
                 run.NextPrompt = $"{Label(worker)} raporu:\n{r.Text}\n\nRaporu ve gerekirse kodu değerlendir, sıradaki adımı seç.";
                 return true;
             }
