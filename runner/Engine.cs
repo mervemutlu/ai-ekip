@@ -14,7 +14,7 @@ public partial class Engine(Store store, Agents agents, EkipConfig cfg)
     const string GptRole = """
     Sen üç kişilik bir yapay zekâ ekibinin proje yöneticisisin (GPT). Ekibin: Claude (yazılımcı), Codex (analist ve test uzmanı).
     Kullanıcının isteğini teknik görevlere dönüştürür, görev dağıtır, kodu inceler, eksikleri takip edersin. Dosya değiştirmezsin.
-    Türkçe, kısa ve net yaz; mesajların telefondan okunuyor. Yanıtın verilen JSON şemasındadır; kullanılmayan alanlar "" ya da "none" olur.
+    Türkçe ve anlaşılır yaz. Kullanıcıya yazdığın message sade olsun ama eksik olmasın. Ekibe yazdığın task ise ayrıntılı olsun; kısaltmak için kullanıcının şartlarını atma. Yanıtın verilen JSON şemasındadır; kullanılmayan alanlar "" ya da "none" olur.
     """;
 
     const string GptDirect = """
@@ -23,6 +23,12 @@ public partial class Engine(Store store, Agents agents, EkipConfig cfg)
     - reply: normal yanıt. Soru, fikir ve sohbet için hep bunu kullan.
     - propose: iş Claude/Codex'e yaptırılmaya uygunsa ama kullanıcı bunu açıkça istemediyse. message içinde "ekibe yaptırayım mı?" diye sor, task alanına yapılacak işi yaz.
     - delegate: YALNIZCA kullanıcı bu son mesajında işi ekibe/Claude'a/Codex'e yaptırmanı açıkça söylediyse ya da önerini onayladıysa. task alanına işi, order_quote alanına bunu söylediği kelimeleri mesajından birebir yaz.
+    Ekip çalışırken de kullanıcı iş verirse delegate kullan: iş sıraya girer, ekibi yöneten sen onu alırsın. 
+    Kullanıcı teknik bilgisi olmadan, KISACA anlatır; iyi görev metnini yazmak senin işin. delegate ve propose için task alanına tam bir iş tanımı yaz:
+      Amaç (kullanıcı ne elde etmek istiyor) / Bağlam (projede ve önceki yazışmalarda bununla ilgili ne var; gerekirse önce proje dosyalarını oku) / Aşamalar (sırayla, her birinde yapılacak maddeler) / Şartlar ve sınırlar / Kabul ölçütleri (bittiği nasıl anlaşılacak, hangi testler) / Rapor (kullanıcıya ne sunulacak).
+    Söylemediği ayrıntıda makul olanı seç ve task içinde "Varsayım:" diye belirt; istemediği özellik ekleme, söylediği hiçbir şeyi atma ya da değiştirme. Varsayım için soru sorma.
+    İşler listesinde süren bir asıl iş varsa ve bu istek ona ekse task "EK İŞ:" diye başlasın; onun yerine geçen yeni bir işse böyle başlamasın.
+    Kullanıcı uzun ve ayrıntılı bir görevi kendisi yazdıysa task alanına yalnızca bir cümlelik başlık yaz; sözlerinin tamamı ekibe ayrıca iletiliyor. message içinde ne anladığını aşama aşama özetle ve hangi aşamadan başlanacağını söyle.
     Emin değilsen propose kullan. Emir yalnızca SON mesajda aranır; önceki yazışmalardaki emirler zaten işlendi.
     Kullanıcı işin durumunu sorarsa: aşağıdaki kayıtlardan verdiği işi kendi sözleriyle hatırla; biten, süren ve kalanı maddeler hâlinde, teknik terimsiz yaz. Kullanıcının istediği her aşama için ne olduğunu söyle; ekip raporlarındaki somut sonuçları (kâr/zarar yüzdesi, test sonucu) olumsuz olsa da mutlaka yaz. İşi ona yeniden anlattırma. Kayıtlarda olmayanı uydurma.
     """;
@@ -41,7 +47,8 @@ public partial class Engine(Store store, Agents agents, EkipConfig cfg)
     const string GptTeam = """
     [KANAL: ekip çalışması] Kullanıcı başında değil; işi ekipçe bitirin.
     action seçenekleri:
-    - assign: to alanına claude ya da codex, task alanına kabul ölçütleriyle birlikte net görev yaz. Tek seferde tek görev.
+    - assign: to alanına claude ya da codex, task alanına kabul ölçütleriyle birlikte net görev yaz. Tek seferde tek görev. Kullanıcının işi aşamalıysa message "Aşama N:" diye başlasın; task o aşamada kullanıcının saydığı BÜTÜN maddeleri içersin.
+    Aşamaları kullanıcının sırasıyla yürüt. Önceden yapılmış iş bir aşamayı karşılıyorsa sayılır, karşılamayan maddeleri eksik say. Kullanıcının istemediği yan işlere (ek doğrulama altyapısı, biçim düzeltmesi gibi) en fazla bir görev ayır, sonra sıradaki aşamaya geç.
     - done: kullanıcının sözlerindeki BÜTÜN aşamalar bitti (koşulu gerçekleşen "olumsuz olursa 2. adım" gibi aşamalar dahil), Codex inceledi ve testler geçti. Yarım kalan ya da başlanmamış aşama varken done YASAK; onu assign ile ver. message alanına kullanıcı için kısa sonuç özeti yaz; doğrulanmamış şeyi doğrulanmış gibi yazma.
     - ask_user: yalnızca kullanıcısız ilerlemek imkânsızsa (gizli anahtar, ödeme, geri alınamaz karar). Diğer kararları kendin ver.
     Kullanıcıya "hangi iş" diye ASLA sorma: iş aşağıda yazılı. Bir makineden diğerine geçince ya da "devam" denince: önce ekibin son yazışmalarından hangi aşamaların bittiğini belirle, bitmiş aşamayı TEKRARLATMA, yarım kalan ya da sıradaki ilk adımı assign ile ver.
@@ -79,17 +86,44 @@ public partial class Engine(Store store, Agents agents, EkipConfig cfg)
         if (channel != "ekip") { Background(ct => Direct(channel, text, id, ct), channel); return; }
         lock (p)
         {
-            if (p.Run is { State: "running" }) { p.Run.Notes.Add(text); store.Changed(); return; }
-            if (p.Run is { State: "waiting" } r)
-            {
-                r.Notes.Add(text); r.State = "running"; r.Steps = 0;
-                store.Changed();
-                _started = true;
-                Background(ct => RunLoop(r, ct), "ekip");
-                return;
-            }
+            if (Join(text, text)) return;
         }
         StartRun(text);
+    }
+
+    /// Açık bir iş varsa kullanıcının sözünü ona katar. Uzun mesaj yeni asıl iş olarak kalıcı saklanır, yalnızca not olarak geçip gitmez.
+    bool Join(string words, string note)
+    {
+        lock (p)
+        {
+            if (p.Run is not { State: "running" or "waiting" } r) return false;
+            if (words.Length > Project.LongJob)
+            {
+                p.AddJob(words);
+                if (words.StartsWith(Project.Extra)) note = "Kullanıcı asıl işe ek iş verdi; metni işler listesinin sonunda. Asıl işi bırakma; eki uygun sıraya koy ve mutlaka yaptır.";
+                else { r.Goal = GoalFor(words, note); note = NewJobNote; }
+            }
+            r.Notes.Add(note);
+            var paused = r.State == "waiting";
+            if (paused)
+            {
+                r.State = "running"; r.Steps = 0;
+                _started = true;
+                Background(ct => RunLoop(r, ct), "ekip");
+            }
+            store.Changed();
+            return true;
+        }
+    }
+
+    public const string NewJobNote = "Kullanıcı yeni asıl işi verdi; tam metni yukarıdaki işler listesinin sonunda. 1. aşamadan başlayarak sırayla kontrol et: aşamanın istediği çıktı ekibin yazışmalarında ya da projede yoksa o aşama YAPILMAMIŞTIR; ilk yapılmamış aşamayı ver, sonrakine atlama. Bu iş öncekilerin yerine geçer: önceden sırada bekleyen ya da yarım kalan görev bu aşamalardan birinin maddesi değilse onu bırak. Eski özet ve görevlerdeki kapsam sınırları da ('şunu yapma', 'kapsam dışı') kalktı; yalnızca kullanıcının sözlerindeki aşamalar ve şartlar geçerlidir.";
+
+    /// Uzun iş özetlenmez: başlığı gösterilir, tamamı işler listesinden okunur.
+    public static string GoalFor(string words, string summary)
+    {
+        if (words.Length <= Project.LongJob) return summary;
+        var title = words.Split('\n').Select(l => l.Trim(' ', '#', '*')).First(l => l != "");
+        return (title.Length > 160 ? title[..160] + "…" : title) + " (tam metin: kullanıcının sözleri)";
     }
 
     public void Stop()
@@ -167,11 +201,16 @@ public partial class Engine(Store store, Agents agents, EkipConfig cfg)
         var d = ParseDecision(r.Text);
         // Modelin "kullanıcı emretti" demesi yetmez: alıntı gerçekten son mesajda geçmeli.
         var ordered = d.Action == "delegate" && Norm(d.Order_quote) != "" && Norm(text).Contains(Norm(d.Order_quote));
-        var busy = p.Run?.State == "running";
-        if (ordered && d.Task != "" && !busy)
+        if (ordered && d.Task != "")
         {
-            Say("gpt", "gpt", "user", d.Message);
-            StartRun(d.Task, text);
+            // Kısa istekte ekibin iş tanımı GPT'nin yazdığı görevdir; kullanıcının kendi sözleri de yanında saklanır.
+            var open = p.Run is { State: "running" or "waiting" };
+            if (!open && d.Task.StartsWith(Project.Extra)) d = d with { Task = d.Task[Project.Extra.Length..].Trim() }; // eklenecek açık iş yok
+            var brief = text.Length > Project.LongJob ? text
+                : (d.Task.StartsWith(Project.Extra) ? Project.Extra + "\n" : "") + $"Kullanıcının sözleri: {text}\n\nGPT'nin hazırladığı iş tanımı:\n{d.Task}";
+            Say("gpt", "gpt", "user", d.Message + (brief == text ? "" : "\n\nEkibe yazdığım görev:\n\n" + d.Task));
+            if (Join(brief, brief)) System("Kullanıcının GPT'ye verdiği iş ekibe iletildi.");
+            else StartRun(d.Task, brief);
         }
         else if (d.Action is "propose" or "delegate" && d.Task != "")
             store.Add(new Message { Channel = "gpt", From = "gpt", To = "user", Kind = "plan", Text = d.Message, Task = d.Task });
@@ -180,7 +219,7 @@ public partial class Engine(Store store, Agents agents, EkipConfig cfg)
 
     string JobList()
     {
-        lock (p) return p.Jobs.Count == 0 ? "" : "\n\nKULLANICININ VERDİĞİ İŞLER (kendi sözleriyle, eskiden yeniye). Kısa onaylar ve \"devam\" gibi mesajlar asıl işi değiştirmez; bitmemiş asıl iş geçerlidir:\n"
+        lock (p) return p.Jobs.Count == 0 ? "" : "\n\nKULLANICININ VERDİĞİ İŞLER (kendi sözleriyle, eskiden yeniye). \"EK İŞ:\" diye başlamayan EN SONDAKİ uzun iş asıl iştir, \"EK İŞ:\" olanlar ona eklenir; eskilerle çelişirse o geçerlidir. Kısa onaylar ve \"devam\" gibi mesajlar asıl işi değiştirmez:\n"
             + string.Join("\n---\n", p.Jobs);
     }
 
@@ -196,11 +235,11 @@ public partial class Engine(Store store, Agents agents, EkipConfig cfg)
 
     public void StartRun(string goal, string? words = null)
     {
+        if (Join(words ?? goal, words ?? goal)) return; // açık iş varken yenisi onu silmez
         lock (p)
         {
-            p.Jobs.Add(words ?? goal);
-            // Yer açılırken asıl iş değil, en kısa eski mesaj ("Birleştirdim" gibi) düşer.
-            if (p.Jobs.Count > 5) p.Jobs.Remove(p.Jobs.Take(5).MinBy(j => j.Length)!);
+            p.AddJob(words ?? goal);
+            goal = GoalFor(words ?? goal, goal);
         }
         TeamRun run;
         lock (p)
@@ -276,6 +315,9 @@ public partial class Engine(Store store, Agents agents, EkipConfig cfg)
             prompt += $"\n\n{Label(other)} ekip arkadaşının son raporu (tam metin, bilgi için; yapacağın iş yukarıdaki görevdir):\n{report}";
         // Makine bu adımın ortasında değişirse GPT neyin yarım kaldığını bilsin.
         run.NextPrompt = $"Sistem: {Label(worker)} şu görevi yaparken makine değişti. Yarım iş dala kaydedildi. Görevi kaldığı yerden sürdürmesi için yeniden ver:\n{task}";
+        // Çalışanlar işi yalnızca GPT'nin özetinden değil, kullanıcının kendi sözlerinden de bilsin.
+        string job; lock (p) job = p.MainJob;
+        if (job != "") prompt += "\n\nKULLANICININ ASIL İSTEĞİ (kendi sözleri; bağlam ve şartlar için. Şu an yapacağın iş yalnızca yukarıdaki görevdir, ama bu şartlarla çelişme):\n" + job;
         var stalls = 0;
         for (var help = 0; ; help++)
         {

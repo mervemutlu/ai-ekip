@@ -49,7 +49,28 @@ public class Project
 {
     public Dictionary<string, string> Sessions { get; set; } = [];
     public TeamRun? Run { get; set; }
-    public List<string> Jobs { get; set; } = []; // kullanıcının ekibe verdiği işler, kendi sözleriyle (son 5)
+    internal List<string> Jobs = []; // kullanıcının ekibe verdiği işler, kendi sözleriyle (son 5)
+    /// İşler uzun olabilir; konu gövdesinin 65 bin karakter sınırına sığsın diye sıkıştırılır.
+    public string JobsZip
+    {
+        get => Store.Zip(JsonSerializer.Serialize(Jobs));
+        set { Jobs = JsonSerializer.Deserialize<List<string>>(Store.Unzip(value))!; Seeded = true; }
+    }
+    internal bool Seeded; // işler yeni biçimde okundu, eski yazışmalardan aramaya gerek yok
+
+    /// Kullanıcının sözlerini kalıcı saklar; aynı işin yeniden gönderilen hâli eskisinin yerine geçer.
+    public void AddJob(string words)
+    {
+        static string Key(string t) => t.Length > 200 ? t[..200] : t;
+        Jobs.RemoveAll(j => Key(j) == Key(words));
+        Jobs.Add(words);
+        // Yer açılırken asıl iş değil, en kısa eski mesaj ("Birleştirdim" gibi) düşer.
+        while (Jobs.Count > 5) Jobs.Remove(Jobs.SkipLast(1).Where(j => j != MainJob).MinBy(j => j.Length)!);
+    }
+
+    public const int LongJob = 300; // bundan uzun kullanıcı mesajı iş tanımı sayılır
+    public const string Extra = "EK İŞ:"; // asıl işin yerine geçmeyen ek istek
+    internal string MainJob => Jobs.LastOrDefault(j => j.Length > LongJob && !j.StartsWith(Extra)) ?? Jobs.LastOrDefault() ?? "";
     public string Branch { get; set; } = "";
     public string ActiveAgent { get; set; } = "";
     public string Activity { get; set; } = "";
@@ -121,6 +142,7 @@ public partial class Store
                 texts[ch] = _long[ch] = Unzip(l.Groups[1].Value);
         }
         if (_issues.Count < Channels.Length) throw new Exception("AI Ekip konuları eksik. kurulum/kur.ps1 dosyasını yeniden çalıştırın.");
+        if (!Project.Seeded && Project.Run != null) await SeedJobs(); // hedefi yeniler, aşağıdaki istem ondan sonra kurulmalı
         if (Project.Run is { State: "running" or "waiting" } run)
         {
             run.NextPrompt = texts.GetValueOrDefault("gpt") is { Length: > 0 } next ? next
@@ -128,26 +150,28 @@ public partial class Store
             foreach (var w in new[] { "claude", "codex" })
                 if (texts.GetValueOrDefault(w) is { Length: > 0 } rep) run.Reports[w] = rep;
         }
-        if (Project.Jobs.Count == 0 && Project.Run != null) await SeedJobs();
         Project.Path = _cfg.Workspace;
         Project.ActiveAgent = Project.Activity = "";
     }
 
-    /// Eski sürümde iş kullanıcının sözleriyle saklanmıyordu; GPT sekmesindeki en uzun kullanıcı mesajı iş tanımıdır.
+    /// Eski sürüm işi eksik saklıyordu: Ekip ve GPT sekmelerindeki uzun kullanıcı mesajları iş tanımıdır.
     async Task SeedJobs()
     {
-        var job = "";
-        for (var page = 1; page <= 10; page++)
-        {
-            var items = await _http.GetFromJsonAsync<JsonElement[]>($"issues/{_issues["gpt"]}/comments?per_page=100&page={page}") ?? [];
-            foreach (var c in items)
+        List<(long Id, string Text)> found = [];
+        foreach (var ch in new[] { "ekip", "gpt" })
+            for (var page = 1; page <= 10; page++)
             {
-                var text = Mark().Replace(c.GetProperty("body").GetString() ?? "", "").Trim();
-                if (c.GetProperty("user").GetProperty("login").GetString() == _owner && text.Length > Math.Max(300, job.Length)) job = text;
+                var items = await _http.GetFromJsonAsync<JsonElement[]>($"issues/{_issues[ch]}/comments?per_page=100&page={page}") ?? [];
+                foreach (var c in items)
+                {
+                    var text = Mark().Replace(c.GetProperty("body").GetString() ?? "", "").Trim();
+                    if (c.GetProperty("user").GetProperty("login").GetString() == _owner && text.Length > global::Project.LongJob)
+                        found.Add((c.GetProperty("id").GetInt64(), text));
+                }
+                if (items.Length < 100) break;
             }
-            if (items.Length < 100) break;
-        }
-        if (job != "") Project.Jobs.Add(job);
+        foreach (var (_, text) in found.OrderBy(f => f.Id)) Project.AddJob(text);
+        if (found.Count > 0) { Project.Run!.Goal = Engine.GoalFor(Project.MainJob, Project.Run.Goal); Project.Run.Notes.Add(Engine.NewJobNote); }
     }
 
     static string Title(string ch) => "AI Ekip · " + ch switch { "ekip" => "Ekip", "gpt" => "GPT", "claude" => "Claude", _ => "Codex" };
@@ -204,6 +228,7 @@ public partial class Store
                     if (int.Parse(c.GetProperty("issue_url").GetString()!.Split('/')[^1]) != _issues[channel]) continue;
                     var user = c.GetProperty("user").GetProperty("login").GetString() == _owner;
                     var text = Mark().Replace(c.GetProperty("body").GetString() ?? "", "").Replace("\u200b", "").Trim();
+                    if (!user && text.StartsWith("Ekip işe başladı: ")) continue; // GPT'nin eski özeti; asıl iş ayrıca veriliyor
                     var max = user ? 4000 : 1500;
                     if (text.Length > max) text = text[..max] + " …";
                     lines.Add((user ? "Kullanıcı: " : "") + text);
@@ -289,13 +314,13 @@ public partial class Store
         }
     }
 
-    static string Zip(string s)
+    internal static string Zip(string s)
     {
         using var ms = new MemoryStream();
         using (var b = new BrotliStream(ms, CompressionLevel.Optimal)) b.Write(Encoding.UTF8.GetBytes(s));
         return Convert.ToBase64String(ms.ToArray());
     }
-    static string Unzip(string s)
+    internal static string Unzip(string s)
     {
         using var r = new StreamReader(new BrotliStream(new MemoryStream(Convert.FromBase64String(s)), CompressionMode.Decompress), Encoding.UTF8);
         return r.ReadToEnd();
