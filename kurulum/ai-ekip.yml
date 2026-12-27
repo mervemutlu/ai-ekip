@@ -42,7 +42,7 @@ jobs:
           if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then echo "is=1" >> "$GITHUB_OUTPUT"; exit 0; fi
           konular=$(gh api -X GET "repos/$R/issues" -f labels="$EKIP_ETIKET" -f state=all -f per_page=100 --jq '[.[].number]')
           n=$(gh api "repos/$R/issues/comments?sort=created&direction=desc&per_page=100&since=$(date -u -d '2 days ago' +%FT%TZ)" \
-            --jq "[.[] | select(.user.login == \"$O\" and .reactions.eyes == 0) | (.issue_url | split(\"/\") | last | tonumber) as $k | select($konular | index($k))] | length")
+            --jq "[.[] | select(.user.login == \"$O\" and .reactions.eyes == 0) | (.issue_url | split(\"/\") | last | tonumber) as \$k | select($konular | index(\$k))] | length")
           if [ "$n" -gt 0 ]; then echo "is=1" >> "$GITHUB_OUTPUT"; fi
 
       - name: Projeyi al
