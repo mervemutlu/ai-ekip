@@ -36,7 +36,7 @@ public static class Proc
         foreach (var a in args) psi.ArgumentList.Add(a);
         psi.Environment["GIT_TERMINAL_PROMPT"] = "0";
         // GitHub yetkisi ve sonraki adımları etkileyen dosyalar yapay zekâlara verilmez.
-        foreach (var k in psi.Environment.Keys.Where(k => k.StartsWith("ACTIONS_") || k is "GITHUB_TOKEN" or "GH_TOKEN"
+        foreach (var k in psi.Environment.Keys.Where(k => k.StartsWith("ACTIONS_") || k is "EKIP_KOD_ANAHTAR" or "GITHUB_TOKEN" or "GH_TOKEN"
                      or "GITHUB_ENV" or "GITHUB_PATH" or "GITHUB_OUTPUT" or "GITHUB_STATE").ToList())
             psi.Environment.Remove(k);
         if (env != null) foreach (var (k, v) in env) psi.Environment[k] = v;
@@ -66,7 +66,7 @@ public static class Proc
         {
             ["GIT_CONFIG_COUNT"] = "1",
             ["GIT_CONFIG_KEY_0"] = $"http.{cfg.Web}/.extraheader",
-            ["GIT_CONFIG_VALUE_0"] = "AUTHORIZATION: basic " + Convert.ToBase64String(Encoding.UTF8.GetBytes("x-access-token:" + cfg.Token))
+            ["GIT_CONFIG_VALUE_0"] = "AUTHORIZATION: basic " + Convert.ToBase64String(Encoding.UTF8.GetBytes("x-access-token:" + cfg.KodAnahtar))
         });
         return (code, (sb + err).Trim());
     }

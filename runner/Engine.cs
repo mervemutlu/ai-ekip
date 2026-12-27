@@ -484,7 +484,7 @@ public partial class Engine(Store store, Agents agents, EkipConfig cfg)
 
     static string Norm(string s) => Spaces().Replace(s.Replace('İ', 'i').Replace('I', 'ı').ToLowerInvariant(), " ").Trim(' ', '.', '!', '"', '\'');
     public static string Label(string a) => a switch { "gpt" => "GPT", "claude" => "Claude", "codex" => "Codex", _ => "Sistem" };
-    string PrLink() => p.Branch == "" ? "" : $"{cfg.Web}/{cfg.Repo}/compare/{cfg.DefaultBranch}...{p.Branch}?expand=1";
+    string PrLink() => p.Branch == "" ? "" : $"{cfg.Web}/{cfg.Kod}/compare/{cfg.DefaultBranch}...{p.Branch}?expand=1";
 
     [GeneratedRegex(@"^DESTEK @(gpt|claude|codex):\s*(.+?)\s*\z", RegexOptions.Multiline | RegexOptions.Singleline)]
     private static partial Regex Support();

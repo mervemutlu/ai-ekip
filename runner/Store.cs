@@ -15,6 +15,11 @@ public class EkipConfig
     public string Workspace = Env("EKIP_PROJE", Env("GITHUB_WORKSPACE", ""));
     public string Temp = Env("RUNNER_TEMP", Path.GetTempPath());
     public string DefaultBranch = Env("EKIP_ANA_DAL", "main");
+    // Sohbetler tek özel depoda (Repo) durur; kod başka bir depodan gelebilir.
+    public string Kod = Env("EKIP_KOD", Env("GITHUB_REPOSITORY", ""));
+    public string KodAnahtar = Env("EKIP_KOD_ANAHTAR", Env("GITHUB_TOKEN", ""));
+    public string MerkezDal = Env("EKIP_MERKEZ_DAL", Env("EKIP_ANA_DAL", "main"));
+    public string Etiket = Env("EKIP_ETIKET", "ai-ekip"); // "ai-ekip" ya da "proje:ad"
     public string ClaudeKomutu = Env("EKIP_CLAUDE", "claude");
     public string CodexKomutu = Env("EKIP_CODEX", "codex");
     public string GptModeli = Env("EKIP_GPT_MODELI", "gpt-6-luna");
@@ -131,9 +136,9 @@ public partial class Store
     public async Task Load()
     {
         Dictionary<string, string> texts = [];
-        foreach (var i in await _http.GetFromJsonAsync<JsonElement[]>("issues?labels=ai-ekip&state=all&per_page=100") ?? [])
+        foreach (var i in await _http.GetFromJsonAsync<JsonElement[]>($"issues?labels={Uri.EscapeDataString(_cfg.Etiket)}&state=all&per_page=100") ?? [])
         {
-            var ch = Array.Find(Channels, c => i.GetProperty("title").GetString() == Title(c));
+            var ch = Array.Find(Channels, c => (i.GetProperty("title").GetString() + " · ").StartsWith(Title(c) + " · "));
             if (ch == null || _issues.ContainsKey(ch)) continue;
             _issues[ch] = i.GetProperty("number").GetInt32();
             if (ch == "ekip" && StateMark().Match(i.GetProperty("body").GetString() ?? "") is { Success: true } m)
@@ -218,14 +223,15 @@ public partial class Store
         List<string> lines = [];
         try
         {
-            for (var page = 1; page <= 10 && lines.Count < count; page++)
+            var total = (await _http.GetFromJsonAsync<JsonElement>($"issues/{_issues[channel]}")).GetProperty("comments").GetInt32();
+            // +1: sayım ile okuma arasında yeni sayfa açılmış olabilir.
+            for (var page = total / 100 + 1; page >= 1 && lines.Count < count; page--)
             {
-                var items = await _http.GetFromJsonAsync<JsonElement[]>($"issues/comments?sort=created&direction=desc&per_page=100&page={page}") ?? [];
-                foreach (var c in items)
+                var items = await _http.GetFromJsonAsync<JsonElement[]>($"issues/{_issues[channel]}/comments?per_page=100&page={page}") ?? [];
+                foreach (var c in items.Reverse())
                 {
                     if (lines.Count >= count) break;
                     if (c.GetProperty("id").GetInt64() >= before) continue;
-                    if (int.Parse(c.GetProperty("issue_url").GetString()!.Split('/')[^1]) != _issues[channel]) continue;
                     var user = c.GetProperty("user").GetProperty("login").GetString() == _owner;
                     var text = Mark().Replace(c.GetProperty("body").GetString() ?? "", "").Replace("\u200b", "").Trim();
                     if (!user && text.StartsWith("Ekip işe başladı: ")) continue; // GPT'nin eski özeti; asıl iş ayrıca veriliyor
@@ -233,7 +239,6 @@ public partial class Store
                     if (text.Length > max) text = text[..max] + " …";
                     lines.Add((user ? "Kullanıcı: " : "") + text);
                 }
-                if (items.Length < 100) break;
             }
         }
         catch (Exception e) when (e is HttpRequestException or TaskCanceledException) { Console.WriteLine("Geçmiş okunamadı: " + e.Message); }
@@ -327,7 +332,7 @@ public partial class Store
     }
 
     public async Task Continue() =>
-        (await _http.PostAsJsonAsync("actions/workflows/ai-ekip.yml/dispatches", new Dictionary<string, string> { ["ref"] = _cfg.DefaultBranch })).EnsureSuccessStatusCode();
+        (await _http.PostAsJsonAsync("actions/workflows/ai-ekip.yml/dispatches", new { @ref = _cfg.MerkezDal, inputs = new { etiket = _cfg.Etiket } })).EnsureSuccessStatusCode();
 
     public async Task Flush() { _outbox.Writer.Complete(); await _pump; }
 

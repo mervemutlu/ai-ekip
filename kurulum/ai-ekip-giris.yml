@@ -1,0 +1,37 @@
+name: AI Ekip girişi
+# ChatGPT girişini yenileyen tek yer burasıdır; projelerin makineleri yenileyemeyen bir kopya kullanır.
+on:
+  schedule:
+    - cron: '17 4 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: ai-ekip-giris
+  cancel-in-progress: false
+
+jobs:
+  giris:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with: { repository: "${{ github.repository_owner }}/ai-ekip", persist-credentials: false }
+      - name: Gerekiyorsa yenile
+        env:
+          GH_TOKEN: ${{ secrets.EKIP_PAT }}
+          CODEX_AUTH_JSON: ${{ secrets.CODEX_AUTH_JSON }}
+        run: |
+          npm install -g --silent @openai/codex
+          bash kurulum/giris.sh yenile
+      - name: Olmadıysa haber ver
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          n=$(gh api "repos/$GITHUB_REPOSITORY/issues?labels=ai-ekip&state=all&per_page=100" --jq '[.[] | select(.title | endswith("Ekip"))][0].number')
+          gh api "repos/$GITHUB_REPOSITORY/issues/$n/comments" -f body='<!-- ai-ekip {"from":"system","to":"","kind":"system","task":""} -->
+          ChatGPT girişi yenilenemedi. Birkaç gün içinde düzelmezse GPT ve Codex durur. En olası neden ekip-makine anahtarının süresinin dolmasıdır.'

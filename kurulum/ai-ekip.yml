@@ -3,6 +3,8 @@ on:
   issue_comment:
     types: [created]
   workflow_dispatch:
+    inputs:
+      etiket: { type: string, default: ai-ekip }
 
 permissions:
   contents: write
@@ -15,11 +17,15 @@ jobs:
     if: >-
       github.event_name == 'workflow_dispatch' ||
       (github.event.comment.user.login == github.repository_owner &&
-       contains(github.event.issue.labels.*.name, 'ai-ekip'))
+       (contains(github.event.issue.labels.*.name, 'ai-ekip') || startsWith(join(github.event.issue.labels.*.name), 'proje:')))
     runs-on: ubuntu-latest
     timeout-minutes: 350
+    # Sohbetler ve anahtarlar bu depoda durur. Etiket hangi projenin kodunda çalışılacağını söyler:
+    # "ai-ekip" bu depo, "proje:ad" aynı hesabın o adlı deposu. Her proje kendi sırasında çalışır.
+    env:
+      EKIP_ETIKET: ${{ inputs.etiket || join(github.event.issue.labels.*.name) }}
     concurrency:
-      group: ai-ekip
+      group: ${{ inputs.etiket || join(github.event.issue.labels.*.name) }}
       cancel-in-progress: false
     steps:
       - name: Bekleyen mesaj var mı
@@ -29,15 +35,35 @@ jobs:
           R: ${{ github.repository }}
           O: ${{ github.repository_owner }}
         run: |
+          ad="${EKIP_ETIKET#proje:}"
+          if [ "$EKIP_ETIKET" = ai-ekip ]; then echo "kod=$R"; echo "hafiza=ai-ekip-hafiza"
+          elif [[ "$ad" =~ ^[A-Za-z0-9._-]+$ ]]; then echo "kod=$O/$ad"; echo "hafiza=ai-ekip-hafiza-$ad"
+          else echo "Geçersiz etiket" >&2; exit 1; fi >> "$GITHUB_OUTPUT"
           if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then echo "is=1" >> "$GITHUB_OUTPUT"; exit 0; fi
+          konular=$(gh api -X GET "repos/$R/issues" -f labels="$EKIP_ETIKET" -f state=all -f per_page=100 --jq '[.[].number]')
           n=$(gh api "repos/$R/issues/comments?sort=created&direction=desc&per_page=100&since=$(date -u -d '2 days ago' +%FT%TZ)" \
-            --jq "[.[] | select(.user.login == \"$O\" and .reactions.eyes == 0)] | length")
+            --jq "[.[] | select(.user.login == \"$O\" and .reactions.eyes == 0) | (.issue_url | split(\"/\") | last | tonumber) as $k | select($konular | index($k))] | length")
           if [ "$n" -gt 0 ]; then echo "is=1" >> "$GITHUB_OUTPUT"; fi
 
       - name: Projeyi al
+        id: proje
         if: steps.bak.outputs.is
         uses: actions/checkout@v4
-        with: { path: proje, fetch-depth: 0, persist-credentials: false }
+        with:
+          repository: ${{ steps.bak.outputs.kod }}
+          token: ${{ env.EKIP_ETIKET == 'ai-ekip' && github.token || secrets.EKIP_PAT }}
+          path: proje
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Projeye erişilemediyse haber ver
+        if: failure() && steps.proje.outcome == 'failure'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          N: ${{ github.event.issue.number }}
+          KOD: ${{ steps.bak.outputs.kod }}
+        run: |
+          [ -n "$N" ] && gh api "repos/$GITHUB_REPOSITORY/issues/$N/comments" -f body="<!-- ai-ekip {\"from\":\"system\",\"to\":\"\",\"kind\":\"system\",\"task\":\"\"} -->
+          $KOD projesinin kodu alınamadı. GitHub'da ekip-makine anahtarının bu projeye Contents = Read and write izni olmalı, proje de boş olmamalı. Düzeltince mesajınızı yeniden gönderin."
       - name: AI Ekip kodunu al
         if: steps.bak.outputs.is
         uses: actions/checkout@v4
@@ -53,7 +79,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         # Yorumla başlayan çalışmalar önbelleğe yazamaz; hafıza bu yüzden artifact olarak saklanır.
         run: |
-          id=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=ai-ekip-hafiza&per_page=30" \
+          id=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=${{ steps.bak.outputs.hafiza }}&per_page=30" \
             --jq '[.artifacts[] | select(.expired | not)] | sort_by(.created_at) | last | .id // empty')
           if [ -z "$id" ]; then echo "Kayıtlı sohbet yok."; exit 0; fi
           cd "$RUNNER_TEMP"
@@ -72,8 +98,7 @@ jobs:
           command -v bwrap >/dev/null || { sudo apt-get -qq update && sudo apt-get -qq install -y bubblewrap; }
           mkdir -p ~/.codex && chmod 700 ~/.codex
           echo 'cli_auth_credentials_store = "file"' > ~/.codex/config.toml
-          (umask 077; printf '%s' "$CODEX_AUTH_JSON" > ~/.codex/auth.json)
-          sha256sum ~/.codex/auth.json > "$RUNNER_TEMP/giris.sha"
+          bash ekip/kurulum/giris.sh makine
           codex login status
 
       - name: Ekip çalışıyor
@@ -82,29 +107,24 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
           CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           EKIP_PROJE: ${{ github.workspace }}/proje
-          EKIP_ANA_DAL: ${{ github.event.repository.default_branch }}
-        run: dotnet run -c Release --project ekip/runner
-
-      - name: Yenilenen ChatGPT girişini sakla
-        if: always() && steps.bak.outputs.is
-        env:
-          GH_TOKEN: ${{ secrets.EKIP_PAT }}
+          EKIP_MERKEZ_DAL: ${{ github.event.repository.default_branch }}
+          EKIP_KOD: ${{ steps.bak.outputs.kod }}
+          EKIP_KOD_ANAHTAR: ${{ env.EKIP_ETIKET == 'ai-ekip' && github.token || secrets.EKIP_PAT }}
         run: |
-          if [ -s ~/.codex/auth.json ] && ! sha256sum --status -c "$RUNNER_TEMP/giris.sha"; then
-            gh secret set CODEX_AUTH_JSON --repo "$GITHUB_REPOSITORY" < ~/.codex/auth.json
-          fi
+          export EKIP_ANA_DAL="$(git -C proje rev-parse --abbrev-ref HEAD)"
+          dotnet run -c Release --project ekip/runner
 
       - name: Sohbetleri paketle
-        if: always() && steps.bak.outputs.is
+        if: always() && steps.proje.outcome == 'success'
         run: |
           mkdir -p ~/.claude/projects ~/.codex/sessions
           tar -C ~ -czf "$RUNNER_TEMP/hafiza.tar.gz" .claude/projects .codex/sessions
       - name: Sohbetleri sakla
         id: sakla
-        if: always() && steps.bak.outputs.is
+        if: always() && steps.proje.outcome == 'success'
         uses: actions/upload-artifact@v4
         with:
-          name: ai-ekip-hafiza
+          name: ${{ steps.bak.outputs.hafiza }}
           path: ${{ runner.temp }}/hafiza.tar.gz
           retention-days: 60
           compression-level: 0
@@ -113,6 +133,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=ai-ekip-hafiza&per_page=100" \
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=${{ steps.bak.outputs.hafiza }}&per_page=100" \
             --jq '.artifacts | sort_by(.created_at) | reverse | .[3:][].id' |
             while read -r id; do gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/artifacts/$id"; done

@@ -96,24 +96,24 @@ try {
 finally { $env:CODEX_HOME = $eski; Remove-Item -Recurse -Force $ch }
 
 Write-Step 'GitHub anahtarları'
-Write-Host "Açılan sayfada anahtar oluşturacaksınız. Only select repositories > $ad"
-Write-Host "  1) Ad: ekip-makine-$ad   Repository permissions: Secrets = Read and write"
-Write-Host '  2) Ad: ekip-telefon  Repository permissions: Issues = Read and write'
-Write-Host "     ekip-telefon zaten varsa yenisini oluşturmayın: github.com/settings/personal-access-tokens > ekip-telefon > Edit"
-Write-Host "     ile depo listesine $ad ekleyin. Regenerate demeyin; telefondaki anahtar aynı kalır."
+Write-Host 'Açılan sayfada iki anahtar oluşturacaksınız:'
+Write-Host '  1) Ad: ekip-makine   Repository access: All repositories   Izinler: Contents ve Secrets = Read and write'
+Write-Host "  2) Ad: ekip-telefon  Only select repositories > $ad        Izin: Issues = Read and write"
 Start-Process 'https://github.com/settings/personal-access-tokens/new'
 Write-Host 'ekip-makine anahtarını yapıştırıp Enter''a basın (yazı görünmez):'
 gh secret set EKIP_PAT --repo $Proje; Assert-Ok 'Anahtar kaydedilemedi.'
 Write-Host 'ekip-telefon anahtarını buraya YAZMAYIN; telefondaki uygulamaya gireceksiniz.'
 
 Write-Step "Çalışma dosyası ($Proje)"
-$yol = "repos/$Proje/contents/.github/workflows/ai-ekip.yml"
-$icerik = [Convert]::ToBase64String([IO.File]::ReadAllBytes("$PSScriptRoot\ai-ekip.yml"))
+foreach ($dosya in 'ai-ekip.yml', 'ai-ekip-giris.yml') {
+$yol = "repos/$Proje/contents/.github/workflows/$dosya"
+$icerik = [Convert]::ToBase64String([IO.File]::ReadAllBytes("$PSScriptRoot\$dosya"))
 $ek = @()
 if (Test-Gh api $yol) { $ek = @('-f', "sha=$(gh api $yol --jq .sha)") }
 gh api -X PUT $yol -f 'message=AI Ekip kurulumu' -f "content=$icerik" -f "branch=$dal" @ek | Out-Null
 Assert-Ok "Çalışma dosyası $dal dalına eklenemedi."
+}
 
 Write-Host "`nKurulum bitti." -ForegroundColor Green
 Write-Host "iPhone'da Safari'den açın: https://$sahip.github.io/ai-ekip/"
-Write-Host "Uygulamada üstteki proje adına dokunup $Proje projesini seçin."
+Write-Host "Proje: $Proje. Diğer projeler için kurulum gerekmez: uygulamada üstteki proje adına dokunup seçin."
